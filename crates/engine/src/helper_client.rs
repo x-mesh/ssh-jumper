@@ -1,0 +1,138 @@
+use std::net::{Ipv4Addr, SocketAddrV4};
+use std::path::Path;
+use std::time::Duration;
+
+use ssh_jumper_core::cidr::ValidatedSet;
+use ssh_jumper_core::i18n::L10n;
+use ssh_jumper_core::ipc::{self, ErrorCode, MAX_LINE_BYTES, Request};
+use thiserror::Error;
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
+use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
+use tokio::sync::Mutex;
+
+use crate::proxy::OrigDst;
+
+pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum HelperError {
+    #[error("헬퍼와의 연결이 끊어졌습니다")]
+    HelperLost,
+    #[error("헬퍼 응답이 {}초 안에 오지 않았습니다", REQUEST_TIMEOUT.as_secs())]
+    Timeout,
+    #[error("헬퍼가 요청을 거부했습니다: {message}")]
+    Rejected {
+        code: Option<ErrorCode>,
+        message: L10n,
+    },
+    #[error("헬퍼 응답이 올바르지 않습니다: {0}")]
+    Protocol(String),
+}
+
+struct Io {
+    reader: BufReader<OwnedReadHalf>,
+    writer: OwnedWriteHalf,
+}
+
+pub struct HelperClient {
+    // 시간 초과나 오류 뒤에는 응답이 어긋날 수 있어 None으로 두고 이후 요청을 HelperLost로 처리한다.
+    io: Mutex<Option<Io>>,
+}
+
+impl HelperClient {
+    pub fn new(stream: UnixStream) -> Self {
+        let (reader, writer) = stream.into_split();
+        Self {
+            io: Mutex::new(Some(Io {
+                reader: BufReader::new(reader),
+                writer,
+            })),
+        }
+    }
+
+    pub async fn connect(path: &Path) -> std::io::Result<Self> {
+        Ok(Self::new(UnixStream::connect(path).await?))
+    }
+
+    pub async fn set_rules(
+        &self,
+        cidrs: &ValidatedSet,
+        listen_port: u16,
+        exclude: &[Ipv4Addr],
+    ) -> Result<(), HelperError> {
+        self.call(&Request::SetRules {
+            cidrs: cidrs.nets.clone(),
+            listen_port,
+            exclude: exclude.to_vec(),
+        })
+        .await
+        .map(|_| ())
+    }
+
+    pub async fn flush(&self) -> Result<(), HelperError> {
+        self.call(&Request::Flush).await.map(|_| ())
+    }
+
+    pub async fn natlook(
+        &self,
+        peer: SocketAddrV4,
+        local: SocketAddrV4,
+    ) -> Result<SocketAddrV4, HelperError> {
+        self.call(&Request::Natlook { peer, local })
+            .await?
+            .dst
+            .ok_or_else(|| HelperError::Protocol("natlook 응답에 dst가 없습니다".into()))
+    }
+
+    async fn call(&self, request: &Request) -> Result<ipc::Response, HelperError> {
+        let mut guard = self.io.lock().await;
+        let io = guard.as_mut().ok_or(HelperError::HelperLost)?;
+        let outcome = tokio::time::timeout(REQUEST_TIMEOUT, exchange(io, request)).await;
+        let response = match outcome {
+            Ok(Ok(response)) => response,
+            Ok(Err(e)) => {
+                *guard = None;
+                return Err(e);
+            }
+            Err(_) => {
+                *guard = None;
+                return Err(HelperError::Timeout);
+            }
+        };
+        if response.ok {
+            Ok(response)
+        } else {
+            Err(HelperError::Rejected {
+                code: response.code,
+                message: response.message.unwrap_or_else(|| L10n::raw("")),
+            })
+        }
+    }
+}
+
+async fn exchange(io: &mut Io, request: &Request) -> Result<ipc::Response, HelperError> {
+    io.writer
+        .write_all(ipc::encode_request(request).as_bytes())
+        .await
+        .map_err(|_| HelperError::HelperLost)?;
+    let mut line = String::new();
+    let read = (&mut io.reader)
+        .take(MAX_LINE_BYTES as u64 + 1)
+        .read_line(&mut line)
+        .await
+        .map_err(|_| HelperError::HelperLost)?;
+    if read == 0 {
+        return Err(HelperError::HelperLost);
+    }
+    if !line.ends_with('\n') {
+        return Err(HelperError::Protocol("응답 줄이 끝나지 않았습니다".into()));
+    }
+    ipc::decode_response(&line).map_err(|e| HelperError::Protocol(e.0.ko))
+}
+
+impl OrigDst for HelperClient {
+    async fn lookup(&self, peer: SocketAddrV4, local: SocketAddrV4) -> Result<SocketAddrV4, String> {
+        self.natlook(peer, local).await.map_err(|e| e.to_string())
+    }
+}

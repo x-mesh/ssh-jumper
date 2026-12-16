@@ -1,0 +1,17 @@
+[package]
+name = "ssh-jumper-helper"
+version = "0.1.0"
+edition.workspace = true
+
+[lib]
+name = "ssh_jumper_helper"
+path = "src/lib.rs"
+
+[[bin]]
+name = "ssh-jumper-helper"
+path = "src/main.rs"
+
+[dependencies]
+ssh-jumper-core = { path = "../core" }
+libc.workspace = true
+serde_json.workspace = true

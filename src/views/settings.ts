@@ -1,0 +1,404 @@
+import {
+  errorText,
+  getLoginItem,
+  getSettings,
+  listProfiles,
+  MAX_RETRIES_LIMIT,
+  resolveSshHost,
+  saveSettings,
+  setLoginItem,
+  type AppSettings,
+  type Forward,
+  type LanguageSetting,
+  type LoginItemStatus,
+  type OnExhausted,
+  type Profile,
+  type Status,
+} from "../api";
+import { esc, icon, stateLabel, STATE_TAG } from "../format";
+import { loadLang, t } from "../i18n";
+import type { View } from "./status";
+
+const NODE_MIN_W = 132;
+const NODE_MAX_W = 188;
+const COL_GAP = 28;
+const MAC_W = 104;
+const ROW_GAP = 20;
+const LINE_H = 18;
+const BASE_H = 44;
+const MAC_H = 64;
+const MAP_PAD = 12;
+/** 상태 태그(22px)가 들어가는 줄이 일반 줄(18px)보다 높은 만큼 */
+const TAG_EXTRA = 4;
+
+interface Hop {
+  label: string;
+  /** 프로필에 적지 않고 ssh 설정의 ProxyJump에서 읽었다. */
+  fromConfig: boolean;
+}
+
+interface MapNode {
+  w?: number;
+  x: number;
+  y: number;
+  h: number;
+  html: string;
+  cls: string;
+}
+
+const exhaustedHelpText = (value: OnExhausted): string =>
+  value === "release" ? t("settings.exhaustedHelpRelease") : t("settings.exhaustedHelpBlock");
+
+const nodeHeight = (lines: number) => BASE_H + lines * LINE_H;
+
+function forwardText(f: Forward): string {
+  const loopback = f.bind_addr === "127.0.0.1" || f.bind_addr === "localhost";
+  const listen = loopback ? `:${f.listen_port}` : `${f.bind_addr}:${f.listen_port}`;
+  const dest = `${f.dest_host ?? ""}:${f.dest_port ?? ""}`;
+  if (f.kind === "local") return `L ${listen} → ${dest}`;
+  if (f.kind === "remote") return t("map.fwdRemote", { listen, dest });
+  return `SOCKS ${listen}`;
+}
+
+interface Line {
+  html: string;
+  /** 잘렸을 때 툴팁으로 보여 줄 전체 글자 */
+  text: string;
+}
+
+const line = (text: string, cls = ""): Line => ({
+  html: cls ? `<span class="${cls}">${esc(text)}</span>` : esc(text),
+  text,
+});
+
+function nodeHtml(iconId: string, title: string, lines: Line[], tag = ""): string {
+  return `
+    <div class="sj-node-head">${icon(iconId, "jk-i-s")}<b title="${esc(title)}">${esc(title)}</b></div>
+    ${lines
+      .map((l, i) =>
+        i === 0 && tag
+          ? `<p class="sj-has-tag" title="${esc(l.text)}"><span class="sj-node-text">${l.html}</span>${tag}</p>`
+          : `<p title="${esc(l.text)}">${l.html}</p>`,
+      )
+      .join("")}`;
+}
+
+function edge(x1: number, y1: number, x2: number, y2: number, cls: string): string {
+  const dx = (x2 - x1) / 2;
+  return `<path class="${cls}" d="M${x1} ${y1} C${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}"/>`;
+}
+
+function renderMap(
+  profiles: Profile[],
+  hops: Map<string, Hop[] | string>,
+  status: Status | null,
+  available: number,
+): string {
+  if (!profiles.length) {
+    return `<p class="jk-hint">${t("map.empty")}</p>`;
+  }
+  const hopsOf = (p: Profile): Hop[] => {
+    const h = hops.get(p.id);
+    return Array.isArray(h) ? h : [];
+  };
+  const maxHops = Math.max(0, ...profiles.map((p) => hopsOf(p).length));
+  const hostCol = maxHops + 1;
+  const destCol = maxHops + 2;
+  // 창 폭에 맞춰 노드 폭을 정한다. 최소 폭으로도 넘치면 도식 안에서 가로로 스크롤한다.
+  const fit = Math.floor((available - MAC_W - COL_GAP * destCol) / destCol);
+  const NODE_W = Math.max(NODE_MIN_W, Math.min(NODE_MAX_W, fit));
+  const colX = (col: number) => (col === 0 ? 0 : MAC_W + COL_GAP + (col - 1) * (NODE_W + COL_GAP));
+
+  const nodes: MapNode[] = [];
+  const paths: string[] = [];
+  const firstPoints: { x: number; y: number; cls: string }[] = [];
+  let top = 0;
+
+  for (const p of profiles) {
+    const active = status?.profile_id === p.id && status.state !== "disconnected";
+    const live = active && status?.state === "connected";
+    const edgeCls = live ? "is-live" : active ? "is-active" : "is-idle";
+    const tag = active
+      ? `<span class="jk-tag ${STATE_TAG[status!.state]}">${stateLabel(status!.state)}</span>`
+      : `<span class="jk-tag jk-tag-mute">${t("map.idle")}</span>`;
+
+    const destLines = [
+      ...p.cidrs.map((c) => (c.enabled ? line(c.cidr, "sj-mono") : line(t("map.cidrOff", { cidr: c.cidr }), "sj-mono sj-off"))),
+      ...p.forwards.map((f) => line(forwardText(f), "sj-mono")),
+    ];
+    if (!destLines.length) destLines.push(line(t("map.noDest"), "sj-off"));
+
+    const hopNote = hops.get(p.id);
+    const hostLines = [line(t("map.profile", { name: p.name }))];
+    if (typeof hopNote === "string") hostLines.push(line(hopNote, "sj-off"));
+
+    const lane: { col: number; h: number; html: string; cls: string }[] = [
+      ...hopsOf(p).map((hop, i) => ({
+        col: i + 1,
+        h: nodeHeight(1),
+        html: nodeHtml("link", hop.label, [line(hop.fromConfig ? t("map.hopConfig") : t("map.hop"))]),
+        cls: hop.fromConfig ? "is-config" : "",
+      })),
+      { col: hostCol, h: nodeHeight(hostLines.length) + TAG_EXTRA, html: nodeHtml("globe", p.ssh.host, hostLines, tag), cls: live ? "is-live" : "" },
+      { col: destCol, h: nodeHeight(destLines.length), html: nodeHtml("target", t("map.dest"), destLines), cls: "" },
+    ];
+    const laneH = Math.max(...lane.map((n) => n.h));
+    const placed = lane.map((n) => ({ ...n, x: colX(n.col), y: top + (laneH - n.h) / 2 }));
+    placed.forEach((n) => nodes.push({ x: n.x, y: n.y, h: n.h, html: n.html, cls: n.cls }));
+    const first = placed[0];
+    const firstY = first.y + first.h / 2;
+    // 경유 호스트가 없는 줄은 경유 칸을 자기 높이에서 가로질러, 다른 줄의 상자 뒤로 지나가지 않게 한다.
+    firstPoints.push({ x: colX(1), y: firstY, cls: edgeCls });
+    if (first.x > colX(1)) paths.push(`<path class="${edgeCls}" d="M${colX(1)} ${firstY} H${first.x}"/>`);
+    for (let i = 1; i < placed.length; i++) {
+      const a = placed[i - 1];
+      const b = placed[i];
+      paths.push(edge(a.x + NODE_W, a.y + a.h / 2, b.x, b.y + b.h / 2, edgeCls));
+    }
+    top += laneH + ROW_GAP;
+  }
+
+  const height = top - ROW_GAP;
+  const macY = Math.max(0, (height - MAC_H) / 2);
+  nodes.unshift({
+    x: 0,
+    y: macY,
+    h: MAC_H,
+    html: nodeHtml("sidebar", t("map.mac"), [line(t("map.macLine"))]),
+    cls: "is-root",
+    w: MAC_W,
+  });
+  firstPoints.forEach((f) => paths.unshift(edge(MAC_W, macY + MAC_H / 2, f.x, f.y, f.cls)));
+  const width = colX(destCol) + NODE_W;
+
+  return `
+    <div class="sj-map-canvas" style="width:${width}px;height:${height}px">
+      <svg class="sj-map-lines" width="${width}" height="${height}" aria-hidden="true">${paths.join("")}</svg>
+      ${nodes
+        .map(
+          (n) =>
+            `<div class="sj-node ${n.cls}" style="left:${n.x}px;top:${n.y}px;width:${n.w ?? NODE_W}px;height:${n.h}px">${n.html}</div>`,
+        )
+        .join("")}
+    </div>`;
+}
+
+export function mountSettings(
+  root: HTMLElement,
+  getStatus: () => Status | null,
+  onLanguageChange: () => void,
+): View {
+  const retryOptions = Array.from({ length: MAX_RETRIES_LIMIT + 1 }, (_, n) =>
+    `<option value="${n}">${n === 0 ? t("settings.retriesZero") : t("settings.retriesN", { n })}</option>`,
+  ).join("");
+  root.innerHTML = `
+    <div class="sj-view">
+      <div class="sj-view-head"><h2>${t("settings.title")}</h2></div>
+      <div class="sj-view-body">
+        <section class="sj-sec" aria-labelledby="se-map-title">
+          <div class="sj-sec-head"><h3 id="se-map-title">${t("map.title")}</h3><span class="jk-hint">${t("map.sub")}</span></div>
+          <div class="sj-map" id="se-map"><p class="jk-hint">${t("common.loading")}</p></div>
+          <p class="jk-hint sj-map-legend"><span class="sj-key is-live"></span>${t("map.legendLive")} <span class="sj-key is-idle"></span>${t("map.legendIdle")} <span class="sj-key is-config"></span>${t("map.legendConfig")}</p>
+        </section>
+
+        <section class="sj-sec" aria-labelledby="se-app-title">
+          <div class="sj-sec-head"><h3 id="se-app-title">${t("settings.app")}</h3></div>
+          <div class="jk-settings sj-rows">
+            <div class="jk-setting">
+              <div><b>${t("settings.language")}</b><p id="se-lang-help">${t("settings.languageHelp")}</p></div>
+              <select class="jk-select jk-select-s" id="se-lang" aria-label="${t("settings.language")}" aria-describedby="se-lang-help" disabled>
+                <option value="system">${t("settings.langSystem")}</option>
+                <option value="ko">${t("lang.ko")}</option>
+                <option value="en">${t("lang.en")}</option>
+              </select>
+            </div>
+            <div class="jk-setting">
+              <div><b>${t("settings.login")}</b><p id="se-login-help">${t("settings.loginHelp")}</p></div>
+              <label class="jk-switch"><input type="checkbox" role="switch" id="se-login" aria-describedby="se-login-help" disabled> <span id="se-login-label">${t("common.off")}</span></label>
+            </div>
+            <div class="jk-setting">
+              <div><b>${t("settings.notify")}</b><p>${t("settings.notifyHelp")}</p></div>
+              <label class="jk-switch"><input type="checkbox" role="switch" id="se-notify" disabled> <span id="se-notify-label">${t("common.on")}</span></label>
+            </div>
+          </div>
+        </section>
+
+        <section class="sj-sec" aria-labelledby="se-drop-title">
+          <div class="sj-sec-head"><h3 id="se-drop-title">${t("settings.dropTitle")}</h3><span class="jk-hint">${t("settings.dropSub")}</span></div>
+          <div class="jk-settings sj-rows">
+            <div class="jk-setting">
+              <div><b>${t("settings.retries")}</b><p>${t("settings.retriesHelp")}</p></div>
+              <select class="jk-select jk-select-s" id="se-retries" aria-label="${t("settings.retries")}" disabled>${retryOptions}</select>
+            </div>
+            <div class="jk-setting">
+              <div><b>${t("settings.exhausted")}</b><p id="se-exhausted-help"></p></div>
+              <div class="jk-segment" role="group" aria-label="${t("settings.exhaustedAria")}" id="se-exhausted">
+                <button type="button" value="release" aria-pressed="true" disabled>${t("settings.exhaustedRelease")}</button>
+                <button type="button" value="block" aria-pressed="false" disabled>${t("settings.exhaustedBlock")}</button>
+              </div>
+            </div>
+          </div>
+        </section>
+        <p id="se-result" role="status" class="jk-hint"></p>
+      </div>
+    </div>`;
+
+  const map = root.querySelector<HTMLElement>("#se-map")!;
+  const login = root.querySelector<HTMLInputElement>("#se-login")!;
+  const loginLabel = root.querySelector<HTMLElement>("#se-login-label")!;
+  const loginHelp = root.querySelector<HTMLElement>("#se-login-help")!;
+  const language = root.querySelector<HTMLSelectElement>("#se-lang")!;
+  const notify = root.querySelector<HTMLInputElement>("#se-notify")!;
+  const notifyLabel = root.querySelector<HTMLElement>("#se-notify-label")!;
+  const retries = root.querySelector<HTMLSelectElement>("#se-retries")!;
+  const exhausted = root.querySelector<HTMLElement>("#se-exhausted")!;
+  const exhaustedHelp = root.querySelector<HTMLElement>("#se-exhausted-help")!;
+  const result = root.querySelector<HTMLElement>("#se-result")!;
+
+  let profiles: Profile[] = [];
+  const hops = new Map<string, Hop[] | string>();
+  let settings: AppSettings | null = null;
+
+  const showResult = (text: string, error = false) => {
+    result.className = error ? "jk-error" : "jk-hint";
+    result.innerHTML = error ? `${icon("info", "jk-i-s")} ${esc(text)}` : esc(text);
+  };
+
+  const renderSettings = () => {
+    if (!settings) return;
+    notify.checked = settings.notify;
+    language.value = settings.language;
+    notifyLabel.textContent = settings.notify ? t("common.on") : t("common.off");
+    retries.value = String(settings.reconnect.max_retries);
+    exhaustedHelp.textContent = exhaustedHelpText(settings.reconnect.on_exhausted);
+    exhausted.querySelectorAll<HTMLButtonElement>("button").forEach((b) => {
+      b.setAttribute("aria-pressed", String(b.value === settings!.reconnect.on_exhausted));
+    });
+    [language, notify, retries, ...exhausted.querySelectorAll("button")].forEach((el) => {
+      (el as HTMLInputElement).disabled = false;
+    });
+  };
+
+  const renderLogin = (status: LoginItemStatus) => {
+    login.checked = status.enabled;
+    login.disabled = !status.available && !status.enabled;
+    loginLabel.textContent = status.enabled ? t("common.on") : t("common.off");
+    loginHelp.textContent = status.available
+      ? t("settings.loginHelp")
+      : `${t("settings.loginHelp")} ${status.reason ?? ""}`;
+  };
+
+  const save = async (next: AppSettings) => {
+    const previous = settings;
+    settings = next;
+    renderSettings();
+    try {
+      await saveSettings(next);
+      showResult(t("settings.saved"));
+    } catch (e) {
+      settings = previous;
+      renderSettings();
+      showResult(t("settings.saveFailed", { error: errorText(e) }), true);
+    }
+  };
+
+  language.addEventListener("change", async () => {
+    if (!settings) return;
+    const previous = settings;
+    const next = { ...settings, language: language.value as LanguageSetting };
+    language.disabled = true;
+    try {
+      await saveSettings(next);
+    } catch (e) {
+      language.value = previous.language;
+      language.disabled = false;
+      showResult(t("settings.saveFailed", { error: errorText(e) }), true);
+      return;
+    }
+    settings = next;
+    try {
+      await loadLang();
+    } catch (e) {
+      language.disabled = false;
+      showResult(t("top.langError", { error: errorText(e) }), true);
+      return;
+    }
+    onLanguageChange();
+  });
+  notify.addEventListener("change", () => {
+    if (settings) void save({ ...settings, notify: notify.checked });
+  });
+  retries.addEventListener("change", () => {
+    if (settings)
+      void save({ ...settings, reconnect: { ...settings.reconnect, max_retries: Number(retries.value) } });
+  });
+  exhausted.addEventListener("click", (event) => {
+    const button = (event.target as HTMLElement).closest<HTMLButtonElement>("button[value]");
+    if (!button || !settings || button.value === settings.reconnect.on_exhausted) return;
+    void save({ ...settings, reconnect: { ...settings.reconnect, on_exhausted: button.value as OnExhausted } });
+  });
+  login.addEventListener("change", async () => {
+    const wanted = login.checked;
+    login.disabled = true;
+    try {
+      renderLogin(await setLoginItem(wanted));
+      showResult(wanted ? t("settings.loginOn") : t("settings.loginOff"));
+    } catch (e) {
+      login.checked = !wanted;
+      login.disabled = false;
+      showResult(errorText(e), true);
+    }
+  });
+
+  const drawMap = () => {
+    map.innerHTML = renderMap(profiles, hops, getStatus(), map.clientWidth - 2 * MAP_PAD);
+  };
+
+  const loadMap = async () => {
+    try {
+      profiles = await listProfiles();
+    } catch (e) {
+      map.innerHTML = `<p class="jk-error">${icon("info", "jk-i-s")} ${esc(t("map.profilesFailed", { error: errorText(e) }))}</p>`;
+      return;
+    }
+    // 프로필에 경유 호스트를 적지 않았으면 ssh가 설정 파일의 ProxyJump를 쓰므로 그 값을 보여 준다.
+    await Promise.all(
+      profiles.map(async (p) => {
+        if (p.ssh.jump.length) {
+          hops.set(p.id, p.ssh.jump.map((label) => ({ label, fromConfig: false })));
+          return;
+        }
+        try {
+          const d = await resolveSshHost(p.ssh.host, p.ssh.config_file ?? null);
+          hops.set(p.id, d.jump.map((label) => ({ label, fromConfig: true })));
+        } catch (e) {
+          hops.set(p.id, t("map.hopFailed", { error: errorText(e) }));
+        }
+      }),
+    );
+    drawMap();
+  };
+
+  void loadMap();
+  void getSettings()
+    .then((s) => {
+      settings = s;
+      renderSettings();
+    })
+    .catch((e) => showResult(t("settings.loadFailed", { error: errorText(e) }), true));
+  void getLoginItem()
+    .then(renderLogin)
+    .catch((e) => showResult(t("settings.loginFailed", { error: errorText(e) }), true));
+
+  let lastKey = "";
+  return {
+    update: () => {
+      const s = getStatus();
+      const key = `${s?.state}|${s?.profile_id}`;
+      if (key !== lastKey && profiles.length) {
+        lastKey = key;
+        drawMap();
+      }
+    },
+  };
+}

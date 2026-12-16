@@ -1,0 +1,77 @@
+use std::fmt::Write;
+use std::net::Ipv4Addr;
+
+use ipnet::Ipv4Net;
+
+pub const ANCHOR: &str = "com.apple/ssh-jumper";
+
+/// `cidrs`가 비어 있으면 빈 문자열을 돌려준다. 입력이 타입으로 제한되어 규칙 문자열을 주입할 수 없다.
+pub fn render(cidrs: &[Ipv4Net], listen_port: u16, exclude: &[Ipv4Addr]) -> String {
+    if cidrs.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    for cidr in cidrs {
+        writeln!(
+            out,
+            "rdr pass on lo0 inet proto tcp from ! 127.0.0.1 to {cidr} -> 127.0.0.1 port {listen_port}"
+        )
+        .expect("String 쓰기는 실패하지 않는다");
+    }
+    out.push_str("pass out quick inet proto tcp to 127.0.0.0/8\n");
+    for ip in exclude {
+        writeln!(out, "pass out quick inet proto tcp to {ip}")
+            .expect("String 쓰기는 실패하지 않는다");
+    }
+    for cidr in cidrs {
+        writeln!(
+            out,
+            "pass out quick route-to lo0 inet proto tcp to {cidr} keep state"
+        )
+        .expect("String 쓰기는 실패하지 않는다");
+    }
+    out
+}
+
+// 인자 형태는 sshuttle 2.0.0 methods/pf.py(Darwin)와 같다.
+
+pub fn load_args() -> Vec<String> {
+    vec!["-a".into(), ANCHOR.into(), "-f".into(), "/dev/stdin".into()]
+}
+
+pub fn flush_args() -> Vec<String> {
+    vec!["-a".into(), ANCHOR.into(), "-F".into(), "all".into()]
+}
+
+pub fn enable_args() -> Vec<String> {
+    vec!["-E".into()]
+}
+
+pub fn release_args(token: u64) -> Vec<String> {
+    vec!["-X".into(), token.to_string()]
+}
+
+pub fn lo_check_args() -> Vec<String> {
+    ["-s", "Interfaces", "-i", "lo", "-v"]
+        .map(String::from)
+        .to_vec()
+}
+
+/// `pfctl -E`의 표준 오류에서 `Token : <숫자>`의 숫자를 뽑는다.
+pub fn parse_token(stderr: &str) -> Option<u64> {
+    stderr.lines().find_map(|line| {
+        let rest = line.trim().strip_prefix("Token")?.trim_start();
+        let rest = rest.strip_prefix(':')?.trim();
+        if rest.is_empty() || !rest.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        rest.parse().ok()
+    })
+}
+
+/// `pfctl -s Interfaces -i lo -v` 출력에 skip 플래그가 있는지 본다.
+pub fn lo_is_skipped(output: &str) -> bool {
+    output
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| word == "skip")
+}

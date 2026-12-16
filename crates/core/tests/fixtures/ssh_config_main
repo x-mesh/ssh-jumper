@@ -1,0 +1,13 @@
+# main config
+Include ssh_config_included "extra config"
+
+Host alpha beta
+    HostName 10.0.0.1
+host=gamma
+Host "quoted one" *.example.com !bad web?
+Host alpha # dup
+HOST delta # trailing comment
+Match host zeta
+    Host inner
+Host
+Host epsilon

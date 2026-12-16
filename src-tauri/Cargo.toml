@@ -1,0 +1,26 @@
+[package]
+name = "ssh-jumper"
+version = "0.1.0"
+edition.workspace = true
+
+[lib]
+name = "ssh_jumper_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "=2.8.1", features = [] }
+
+[dependencies]
+tauri = { version = "=2.13.1", features = ["tray-icon"] }
+ssh-jumper-core = { path = "../crates/core" }
+ssh-jumper-engine = { path = "../crates/engine" }
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+# 메뉴 막대 메뉴 첫 줄에 스위치 뷰를 넣으려고 Tauri가 쓰는 버전 그대로 직접 쓴다.
+muda = { version = "=0.22.2", default-features = false }
+objc2 = "=0.6.5"
+objc2-foundation = { version = "=0.3.2", default-features = false, features = ["std", "NSString", "NSGeometry", "NSObject", "NSArray", "NSLocale"] }
+objc2-app-kit = { version = "=0.3.2", default-features = false, features = ["std", "objc2-core-foundation", "NSResponder", "NSView", "NSControl", "NSTextField", "NSFont", "NSColor", "NSMenu", "NSMenuItem", "NSCell", "NSText", "NSBezierPath", "NSEvent", "NSGraphics"] }
+tauri-plugin-notification = "=2.8.1"
