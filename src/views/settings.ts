@@ -326,17 +326,24 @@ export function mountSettings(
   const isTrusted = (n: CurrentNetwork) =>
     !!settings?.auto_connect.trusted.some((x) => x.gateway_ip === n.gateway_ip && x.gateway_mac === n.gateway_mac);
 
+  let profileOptions = "";
   const renderAuto = () => {
     if (!settings) return;
     const auto = settings.auto_connect;
     autoMode.value = auto.mode;
     autoMode.disabled = false;
     const known = profiles.some((p) => p.id === auto.profile_id);
-    autoProfile.innerHTML =
+    const options =
       (known ? "" : `<option value="">${t("settings.autoProfilePick")}</option>`) +
       profiles.map((p) => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join("");
-    autoProfile.value = known ? (auto.profile_id ?? "") : "";
-    autoProfile.disabled = auto.mode === "off";
+    // 네트워크 줄을 갱신할 때마다 목록을 다시 만들면 열려 있던 선택 상자가 닫히거나 값이 되돌아간다.
+    if (options !== profileOptions) {
+      profileOptions = options;
+      autoProfile.innerHTML = options;
+    }
+    if (document.activeElement !== autoProfile) autoProfile.value = known ? (auto.profile_id ?? "") : "";
+    // 자동 연결을 켜기 전에 프로필부터 고를 수 있어야 한다.
+    autoProfile.disabled = profiles.length === 0;
 
     if (networkError) {
       netLine.className = "jk-error sj-wrap-text";
