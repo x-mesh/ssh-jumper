@@ -145,7 +145,7 @@ async fn serve<O: OrigDst>(
     Ok(())
 }
 
-async fn socks_connect(socks_port: u16, dst: SocketAddrV4) -> Result<TcpStream, String> {
+pub(crate) async fn socks_connect(socks_port: u16, dst: SocketAddrV4) -> Result<TcpStream, String> {
     let mut stream = TcpStream::connect((Ipv4Addr::LOCALHOST, socks_port))
         .await
         .map_err(|e| e.to_string())?;

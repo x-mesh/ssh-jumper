@@ -8,11 +8,13 @@ import {
   saveProfile,
   setAllEnabled,
   setCidrEnabled,
+  suggestRoutes,
   type ForwardKind,
+  type RouteCandidate,
   type Profile,
   type Status,
 } from "../api";
-import { checkCidrs, esc, icon, portError } from "../format";
+import { MAX_DNS_DOMAINS, checkCidrs, dnsDomainError, dnsServerError, esc, icon, parseCidr, portError } from "../format";
 import { t } from "../i18n";
 import type { View } from "./status";
 
@@ -34,6 +36,9 @@ interface Draft {
   configFile: string;
   jump: string[];
   cidrs: { cidr: string; enabled: boolean }[];
+  exclude: string[];
+  dnsServer: string;
+  dnsDomains: string[];
   forwards: DraftForward[];
 }
 
@@ -55,6 +60,9 @@ function toDraft(p: Profile): Draft {
     configFile: p.ssh.config_file ?? DEFAULT_SSH_CONFIG,
     jump: [...p.ssh.jump],
     cidrs: p.cidrs.map((c) => ({ ...c })),
+    exclude: [...(p.exclude ?? [])],
+    dnsServer: p.dns?.server ?? "",
+    dnsDomains: [...(p.dns?.domains ?? [])],
     forwards: p.forwards.map((f) => ({
       kind: f.kind,
       bind: f.bind_addr,
@@ -84,6 +92,9 @@ function newDraft(): Draft {
     configFile: DEFAULT_SSH_CONFIG,
     jump: [],
     cidrs: [],
+    exclude: [],
+    dnsServer: "",
+    dnsDomains: [],
     forwards: [],
   };
 }
@@ -93,6 +104,7 @@ function parsePort(text: string): number | null {
 }
 
 function toProfile(d: Draft): Profile {
+  const domains = d.dnsDomains.map((x) => x.trim()).filter((x) => x !== "");
   return {
     id: d.id,
     name: d.name.trim(),
@@ -105,6 +117,8 @@ function toProfile(d: Draft): Profile {
       jump: d.jump.map((j) => j.trim()).filter((j) => j !== ""),
     },
     cidrs: d.cidrs.map((c) => ({ cidr: c.cidr.trim(), enabled: c.enabled })),
+    exclude: d.exclude.map((c) => c.trim()).filter((c) => c !== ""),
+    dns: domains.length ? { server: d.dnsServer.trim(), domains } : null,
     forwards: d.forwards.map((f) => ({
       kind: f.kind,
       bind_addr: f.bind.trim(),
@@ -171,6 +185,13 @@ export function mountProfiles(
   let confirmDelete = false;
   let knownHosts = new Set<string>();
   let hostHint = "";
+  type RouteFind =
+    | { kind: "idle" }
+    | { kind: "loading" }
+    | { kind: "error"; text: string }
+    | { kind: "done"; items: RouteCandidate[] };
+  let routeFind: RouteFind = { kind: "idle" };
+  let routeSeq = 0;
 
   const showLoadError = (text: string) => {
     loadError.innerHTML = text
@@ -203,6 +224,34 @@ export function mountProfiles(
       if (e && (submitted || c.cidr.trim() !== "")) err(`cidr.${i}`, e);
       else if (check.warnings[i]) out.set(`cidr.${i}`, { kind: "warn", text: check.warnings[i]! });
     });
+    const ranges = draft.cidrs.map((c) => parseCidr(c.cidr)).filter((r) => typeof r !== "string");
+    const seenExclude = new Set<string>();
+    draft.exclude.forEach((text, i) => {
+      if (text.trim() === "") return;
+      const r = parseCidr(text);
+      if (typeof r === "string") return err(`exclude.${i}`, r);
+      if (seenExclude.has(r.key)) return err(`exclude.${i}`, t("profiles.excludeDuplicate"));
+      seenExclude.add(r.key);
+      if (!ranges.some((c) => c.start <= r.start && r.end <= c.end)) {
+        out.set(`exclude.${i}`, { kind: "warn", text: t("profiles.excludeOutside") });
+      }
+    });
+    const seenDomain = new Set<string>();
+    let domainCount = 0;
+    draft.dnsDomains.forEach((text, i) => {
+      if (text.trim() === "") return;
+      domainCount += 1;
+      const e = dnsDomainError(text);
+      if (e) return err(`dnsDomain.${i}`, e);
+      const key = text.trim().toLowerCase();
+      if (seenDomain.has(key)) return err(`dnsDomain.${i}`, t("dns.duplicate"));
+      seenDomain.add(key);
+      if (domainCount > MAX_DNS_DOMAINS) err(`dnsDomain.${i}`, t("dns.tooMany", { max: MAX_DNS_DOMAINS }));
+    });
+    if (domainCount > 0) {
+      if (draft.dnsServer.trim() !== "") err("dnsServer", dnsServerError(draft.dnsServer));
+      else if (submitted) err("dnsServer", t("dns.serverRequired"));
+    }
     return out;
   };
 
@@ -249,6 +298,24 @@ export function mountProfiles(
         ${cell(srInput(t("profiles.cidrN", { n: i + 1 }), `pf-cidr-${i}`, `data-k="cidr" data-i="${i}"`, c.cidr, 'placeholder="10.0.0.0/8"', "sj-mono"), `cidr.${i}`)}
         <span class="sj-sw"><label class="jk-switch"><input type="checkbox" role="switch" data-k="cidr-enabled" data-i="${i}" ${c.enabled ? "checked" : ""}> ${c.enabled ? t("common.on") : t("common.off")}</label></span>
         ${del("del-cidr", i, t("profiles.cidrN", { n: i + 1 }))}
+      </div>`,
+      )
+      .join("");
+    const excludeRows = d.exclude
+      .map(
+        (c, i) => `
+      <div class="sj-li sj-li-2">
+        ${cell(srInput(t("profiles.excludeN", { n: i + 1 }), `pf-exclude-${i}`, `data-k="exclude" data-i="${i}"`, c, 'placeholder="10.0.5.0/24"', "sj-mono"), `exclude.${i}`)}
+        ${del("del-exclude", i, t("profiles.excludeN", { n: i + 1 }))}
+      </div>`,
+      )
+      .join("");
+    const dnsRows = d.dnsDomains
+      .map(
+        (c, i) => `
+      <div class="sj-li sj-li-2">
+        ${cell(srInput(t("profiles.dnsDomainN", { n: i + 1 }), `pf-dns-${i}`, `data-k="dns-domain" data-i="${i}"`, c, 'placeholder="corp.example.com" autocomplete="off"', "sj-mono"), `dnsDomain.${i}`)}
+        ${del("del-dns", i, t("profiles.dnsDomainN", { n: i + 1 }))}
       </div>`,
       )
       .join("");
@@ -317,11 +384,30 @@ export function mountProfiles(
           </section>
           <section class="sj-sec">
             <div class="sj-sec-head"><h3>${t("profiles.cidrHeading", { on: enabledCount, total: d.cidrs.length })}</h3>
-              <div class="sj-sec-tools"><button type="button" class="jk-btn" data-act="all-on">${t("profiles.allOn")}</button><button type="button" class="jk-btn" data-act="all-off">${t("profiles.allOff")}</button></div></div>
+              <div class="sj-sec-tools"><button type="button" class="jk-btn" data-act="find-routes" ${routeFind.kind === "loading" ? "disabled" : ""}>${icon("search")} ${t("profiles.findRoutes")}</button><button type="button" class="jk-btn" data-act="all-on">${t("profiles.allOn")}</button><button type="button" class="jk-btn" data-act="all-off">${t("profiles.allOff")}</button></div></div>
             <div class="sj-group sj-group-pad">
               ${cidrRows}
               <p class="jk-error" id="pf-cidr-error" hidden></p>
+              ${routePanel()}
               <div><button type="button" class="jk-btn jk-btn-soft" data-act="add-cidr">${icon("plus")} ${t("profiles.addCidr")}</button></div>
+            </div>
+          </section>
+          <section class="sj-sec">
+            <div class="sj-sec-head"><h3>${t("profiles.excludeHeading", { n: d.exclude.length })}</h3><span class="jk-hint">${t("profiles.excludeHelp")}</span></div>
+            <div class="sj-group sj-group-pad">
+              ${excludeRows}
+              <div><button type="button" class="jk-btn jk-btn-soft" data-act="add-exclude">${icon("plus")} ${t("profiles.addExclude")}</button></div>
+            </div>
+          </section>
+          <section class="sj-sec">
+            <div class="sj-sec-head"><h3>${t("profiles.dnsHeading", { n: d.dnsDomains.length })}</h3><span class="jk-hint">${t("profiles.dnsHelp")}</span></div>
+            <div class="sj-group">
+              ${row(t("profiles.rowDnsServer"), "pf-dns-server", cell(input("pf-dns-server", 'data-k="dns-server"', d.dnsServer, 'placeholder="10.0.0.2" autocomplete="off"', "sj-mono"), "dnsServer"))}
+              ${row(
+                t("profiles.rowDnsDomains"),
+                d.dnsDomains.length ? "pf-dns-0" : "pf-add-dns",
+                `<div class="sj-cell" style="gap:var(--jk-space-1-5)">${dnsRows}<div><button type="button" class="jk-btn jk-btn-soft" id="pf-add-dns" data-act="add-dns">${icon("plus")} ${t("profiles.addDnsDomain")}</button></div></div>`,
+              )}
             </div>
           </section>
           <section class="sj-sec">
@@ -341,6 +427,57 @@ export function mountProfiles(
     applyMessages();
   };
 
+  function routePanel(): string {
+    if (!draft) return "";
+    switch (routeFind.kind) {
+      case "idle":
+        return "";
+      case "loading":
+        return `<p class="jk-hint" role="status">${t("profiles.routesLoading")}</p>`;
+      case "error":
+        return `<p class="jk-error" role="alert">${icon("alert", "jk-i-s")} ${esc(routeFind.text)}</p>`;
+      case "done": {
+        const close = `<button type="button" class="jk-btn" data-act="routes-close">${t("profiles.routesClose")}</button>`;
+        if (!routeFind.items.length) {
+          return `<div class="sj-suggest"><div class="sj-suggest-head"><span class="jk-hint">${t("profiles.routesEmpty")}</span>${close}</div></div>`;
+        }
+        const have = new Set(draft.cidrs.map((c) => c.cidr.trim()));
+        const rows = routeFind.items
+          .map((r, i) => {
+            const dev = r.dev ?? "?";
+            const meta = r.via ? t("profiles.routeVia", { dev, via: r.via }) : t("profiles.routeDirect", { dev });
+            const action = have.has(r.cidr)
+              ? `<span class="jk-tag">${t("profiles.routeAdded")}</span>`
+              : `<button type="button" class="jk-btn jk-btn-soft" data-act="route-add" data-i="${i}">${icon("plus")} ${t("profiles.routeAdd")}</button>`;
+            return `<div class="sj-suggest-row"><span class="sj-mono">${esc(r.cidr)}</span><span class="jk-hint">${esc(meta)}</span>${action}</div>`;
+          })
+          .join("");
+        return `<div class="sj-suggest"><div class="sj-suggest-head"><b>${t("profiles.routesTitle")}</b><span class="jk-hint">${t("profiles.routesHelp")}</span>${close}</div>${rows}</div>`;
+      }
+    }
+  }
+
+  const findRoutes = async () => {
+    if (!draft) return;
+    if (draft.host.trim() === "") {
+      routeFind = { kind: "error", text: t("profiles.findRoutesNeedHost") };
+      renderEditor();
+      return;
+    }
+    const seq = ++routeSeq;
+    routeFind = { kind: "loading" };
+    renderEditor();
+    try {
+      const items = await suggestRoutes(toProfile(draft).ssh);
+      if (seq !== routeSeq) return;
+      routeFind = { kind: "done", items };
+    } catch (e) {
+      if (seq !== routeSeq) return;
+      routeFind = { kind: "error", text: t("profiles.routesFailed", { error: errorText(e) }) };
+    }
+    renderEditor();
+  };
+
   const renderAll = () => {
     renderList();
     renderEditor();
@@ -349,6 +486,8 @@ export function mountProfiles(
   const select = (p: Profile | null) => {
     draft = p ? toDraft(p) : null;
     hostHint = "";
+    routeFind = { kind: "idle" };
+    routeSeq++;
     savedCidrs = new Set(p ? p.cidrs.map((c) => c.cidr) : []);
     isNew = false;
     submitted = false;
@@ -447,6 +586,9 @@ export function mountProfiles(
         break;
       case "jump": draft.jump[i] = el.value; break;
       case "cidr": draft.cidrs[i].cidr = el.value; break;
+      case "exclude": draft.exclude[i] = el.value; break;
+      case "dns-server": draft.dnsServer = el.value; break;
+      case "dns-domain": draft.dnsDomains[i] = el.value; break;
       case "fwd-bind": draft.forwards[i].bind = el.value; break;
       case "fwd-listen": draft.forwards[i].listen = el.value; break;
       case "fwd-destHost": draft.forwards[i].destHost = el.value; break;
@@ -519,12 +661,24 @@ export function mountProfiles(
       case "del-jump": draft.jump.splice(i, 1); break;
       case "add-cidr": draft.cidrs.push({ cidr: "", enabled: true }); renderEditor(); editor.querySelector<HTMLInputElement>(`#pf-cidr-${draft.cidrs.length - 1}`)?.focus(); return;
       case "del-cidr": draft.cidrs.splice(i, 1); break;
+      case "add-exclude": draft.exclude.push(""); renderEditor(); editor.querySelector<HTMLInputElement>(`#pf-exclude-${draft.exclude.length - 1}`)?.focus(); return;
+      case "del-exclude": draft.exclude.splice(i, 1); break;
+      case "add-dns": draft.dnsDomains.push(""); renderEditor(); editor.querySelector<HTMLInputElement>(`#pf-dns-${draft.dnsDomains.length - 1}`)?.focus(); return;
+      case "del-dns": draft.dnsDomains.splice(i, 1); break;
       case "add-fwd":
         draft.forwards.push({ kind: "local", bind: "127.0.0.1", listen: "", destHost: "", destPort: "" });
         renderEditor();
         editor.querySelector<HTMLInputElement>(`#pf-fl-${draft.forwards.length - 1}`)?.focus();
         return;
       case "del-fwd": draft.forwards.splice(i, 1); break;
+      case "find-routes": void findRoutes(); return;
+      case "routes-close": routeFind = { kind: "idle" }; routeSeq++; renderEditor(); return;
+      case "route-add": {
+        if (routeFind.kind !== "done") return;
+        const cidr = routeFind.items[i]?.cidr;
+        if (cidr && !draft.cidrs.some((c) => c.cidr.trim() === cidr)) draft.cidrs.push({ cidr, enabled: true });
+        break;
+      }
       case "all-on": void setAll(true); return;
       case "all-off": void setAll(false); return;
       case "delete": void removeProfile(); return;

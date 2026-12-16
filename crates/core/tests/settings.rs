@@ -111,3 +111,77 @@ fn notices_in_english() {
     let n = on_transition(&State::Connecting, &message, "jw", Lang::Ko).unwrap();
     assert_eq!(n.body, "인증 실패");
 }
+
+mod auto_connect {
+    use ssh_jumper_core::settings::{AppSettings, AutoConnect, AutoConnectMode, MAX_TRUSTED_NETWORKS, TrustedNetwork};
+
+    fn trusted(ip: &str, mac: &str) -> TrustedNetwork {
+        TrustedNetwork { gateway_ip: ip.into(), gateway_mac: mac.into(), label: format!("{ip} ({})", &mac[..8]) }
+    }
+
+    #[test]
+    fn old_settings_files_load_with_auto_connect_off() {
+        let old = r#"{"reconnect":{"max_retries":5,"on_exhausted":"block"},"notify":false,"language":"en"}"#;
+        let s: AppSettings = serde_json::from_str(old).unwrap();
+        assert_eq!(s.auto_connect, AutoConnect::default());
+        assert_eq!(s.auto_connect.mode, AutoConnectMode::Off);
+        assert_eq!(s.reconnect.max_retries, 5);
+        assert!(!s.notify);
+
+        let partial: AppSettings = serde_json::from_str(r#"{"auto_connect":{"mode":"network"}}"#).unwrap();
+        assert_eq!(partial.auto_connect.mode, AutoConnectMode::Network);
+        assert_eq!(partial.auto_connect.profile_id, None);
+        assert!(partial.auto_connect.trusted.is_empty());
+    }
+
+    #[test]
+    fn auto_connect_round_trips_through_json() {
+        let s = AppSettings {
+            auto_connect: AutoConnect {
+                mode: AutoConnectMode::Network,
+                profile_id: Some("p1".into()),
+                trusted: vec![trusted("192.168.0.1", "a4:83:e7:01:02:03")],
+            },
+            ..AppSettings::default()
+        };
+        let json = serde_json::to_string_pretty(&s).unwrap();
+        assert!(json.contains(r#""mode": "network""#), "{json}");
+        let back: AppSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, s);
+        assert!(back.validate().is_ok());
+    }
+
+    #[test]
+    fn a_profile_is_required_unless_auto_connect_is_off() {
+        let mut s = AppSettings::default();
+        for mode in [AutoConnectMode::Launch, AutoConnectMode::Network] {
+            s.auto_connect.mode = mode;
+            assert!(s.validate().is_err(), "{mode:?}: 프로필 없음");
+            s.auto_connect.profile_id = Some(String::new());
+            assert!(s.validate().is_err(), "{mode:?}: 빈 프로필");
+            s.auto_connect.profile_id = Some("p1".into());
+            assert!(s.validate().is_ok());
+            s.auto_connect.profile_id = None;
+        }
+        s.auto_connect.mode = AutoConnectMode::Off;
+        assert!(s.validate().is_ok());
+    }
+
+    #[test]
+    fn trusted_networks_are_validated() {
+        let mut s = AppSettings::default();
+        s.auto_connect.trusted = vec![trusted("192.168.0.1", "a4:83:e7:01:02:03")];
+        assert!(s.validate().is_ok());
+        for (ip, mac) in [
+            ("not-an-ip", "a4:83:e7:01:02:03"),
+            ("192.168.0.1", "a4:83:e7:1:2:3"),
+            ("192.168.0.1", "A4:83:E7:01:02:03"),
+            ("192.168.0.1", "zz"),
+        ] {
+            s.auto_connect.trusted = vec![TrustedNetwork { gateway_ip: ip.into(), gateway_mac: mac.into(), label: String::new() }];
+            assert!(s.validate().is_err(), "{ip} {mac}");
+        }
+        s.auto_connect.trusted = vec![trusted("192.168.0.1", "a4:83:e7:01:02:03"); MAX_TRUSTED_NETWORKS + 1];
+        assert!(s.validate().is_err());
+    }
+}

@@ -75,14 +75,16 @@ pub fn init(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
 
     // 재연결 같은 비동기 상태 변화와 프로필 저장을 메뉴에 반영한다.
     let app = app.clone();
+    let poll_app = app.clone();
     tauri::async_runtime::spawn(async move {
         loop {
             tokio::time::sleep(POLL_INTERVAL).await;
-            if let Err(e) = refresh(&app) {
-                app.state::<AppCore>().report_error(&format!("트레이 메뉴를 갱신하지 못했습니다: {e}"));
+            if let Err(e) = refresh(&poll_app) {
+                poll_app.state::<AppCore>().report_error(&format!("트레이 메뉴를 갱신하지 못했습니다: {e}"));
             }
         }
     });
+    crate::auto_connect::spawn(app);
     Ok(())
 }
 
@@ -101,8 +103,9 @@ fn current_items(app: &AppHandle) -> Result<Vec<ModelItem>, AppError> {
     let state = core.engine_state();
     let profiles = core.list_profiles()?;
     let selected = selected_profile(&core)?;
-    Ok(tray_model::build(
+    Ok(tray_model::build_with_latency(
         &state,
+        core.latency(),
         &profiles,
         selected.as_ref().map(|p| p.id.as_str()),
         core.lang(),

@@ -5,8 +5,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::{Manager, RunEvent, WindowEvent};
 
 pub mod app_core;
+pub mod auto_connect;
 pub mod commands;
 pub mod logfile;
+pub mod netinfo;
 pub mod session;
 pub mod tray;
 mod tray_menu;
@@ -58,6 +60,7 @@ pub fn run() {
             commands::delete_profile,
             commands::list_ssh_hosts,
             commands::resolve_ssh_host,
+            commands::suggest_routes,
             commands::list_identity_files,
             commands::get_logs,
             commands::connect,
@@ -72,6 +75,7 @@ pub fn run() {
             commands::get_login_item,
             commands::set_login_item,
             commands::get_language,
+            commands::get_current_network,
         ])
         .build(tauri::generate_context!())
         .expect("Tauri 앱 빌드에 실패했습니다");

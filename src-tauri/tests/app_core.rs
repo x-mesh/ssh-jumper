@@ -45,6 +45,8 @@ fn profile(id: &str, cidr: &str) -> Profile {
             enabled: true,
         }],
         forwards: vec![],
+        exclude: vec![],
+        dns: None,
     }
 }
 

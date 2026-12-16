@@ -112,6 +112,30 @@ pub fn build(
     forwards: &[Forward],
     internal_socks_port: u16,
 ) -> Result<Vec<String>, SshArgsError> {
+    let mut args = vec!["-N".to_string()];
+    args.extend(connection_args(ssh)?);
+    args.push("-D".into());
+    args.push(format!("127.0.0.1:{internal_socks_port}"));
+    for f in forwards {
+        forward_args(f, &mut args)?;
+    }
+    args.push("--".into());
+    args.push(ssh.host.clone());
+    Ok(args)
+}
+
+/// 원격 셸에서 고정 명령 하나를 실행할 인자. 명령은 사용자 입력이 아니라 호출자가 정한 상수다.
+pub fn remote_command_args(ssh: &SshConfig, command: &str) -> Result<Vec<String>, SshArgsError> {
+    let mut args = connection_args(ssh)?;
+    args.extend(["-o".to_string(), "ConnectTimeout=10".to_string(), "-T".to_string()]);
+    args.push("--".into());
+    args.push(ssh.host.clone());
+    args.push(command.into());
+    Ok(args)
+}
+
+/// 터널과 원격 명령이 함께 쓰는 접속 옵션. `-N`, 포워드, 호스트는 넣지 않는다.
+fn connection_args(ssh: &SshConfig) -> Result<Vec<String>, SshArgsError> {
     check_hop("host", &ssh.host)?;
     for hop in &ssh.jump {
         if hop.contains(',') {
@@ -130,7 +154,6 @@ pub fn build(
     }
 
     let mut args: Vec<String> = [
-        "-N",
         "-S",
         "none",
         "-o",
@@ -162,13 +185,6 @@ pub fn build(
         args.push("-i".into());
         args.push(identity.into());
     }
-    args.push("-D".into());
-    args.push(format!("127.0.0.1:{internal_socks_port}"));
-    for f in forwards {
-        forward_args(f, &mut args)?;
-    }
-    args.push("--".into());
-    args.push(ssh.host.clone());
     Ok(args)
 }
 

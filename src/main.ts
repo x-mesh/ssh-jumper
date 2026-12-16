@@ -7,7 +7,7 @@ import {
   type Status,
   type Traffic,
 } from "./api";
-import { esc, icon, stateLabel, STATE_TAG } from "./format";
+import { esc, icon, latencyLabel, stateLabel, STATE_TAG } from "./format";
 import { loadLang, t, useNavigatorLang } from "./i18n";
 import { mountLogs } from "./views/logs";
 import { mountProfiles } from "./views/profiles";
@@ -100,11 +100,16 @@ function show(id: RouteId, force = false): void {
   }
 }
 
+function topLatency(s: Status): string {
+  const label = latencyLabel(s);
+  return label ? ` · ${esc(label)}` : "";
+}
+
 function render(): void {
   // 언어를 읽는 동안 가시성 변화로 폴링이 먼저 시작될 수 있다. 셸은 start()가 만든 뒤에 그린다.
   if (!topState) return;
   topState.innerHTML = status
-    ? `<span class="jk-tag ${STATE_TAG[status.state]}">${stateLabel(status.state)}</span>${
+    ? `<span class="jk-tag ${STATE_TAG[status.state]}">${stateLabel(status.state)}${topLatency(status)}</span>${
         status.state === "connected" && status.cidrs.length
           ? ` <span class="jk-hint">${t("top.cidrsOn", { on: status.cidrs.filter((c) => c.enabled).length, total: status.cidrs.length })}</span>`
           : ""

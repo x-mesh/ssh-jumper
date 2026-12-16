@@ -1,4 +1,5 @@
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::SocketAddrV4;
+use ipnet::Ipv4Net;
 use std::path::Path;
 use std::time::Duration;
 
@@ -59,7 +60,7 @@ impl HelperClient {
         &self,
         cidrs: &ValidatedSet,
         listen_port: u16,
-        exclude: &[Ipv4Addr],
+        exclude: &[Ipv4Net],
     ) -> Result<(), HelperError> {
         self.call(&Request::SetRules {
             cidrs: cidrs.nets.clone(),
@@ -72,6 +73,19 @@ impl HelperClient {
 
     pub async fn flush(&self) -> Result<(), HelperError> {
         self.call(&Request::Flush).await.map(|_| ())
+    }
+
+    pub async fn set_resolvers(&self, domains: &[String], port: u16) -> Result<(), HelperError> {
+        self.call(&Request::SetResolvers {
+            domains: domains.to_vec(),
+            port,
+        })
+        .await
+        .map(|_| ())
+    }
+
+    pub async fn clear_resolvers(&self) -> Result<(), HelperError> {
+        self.call(&Request::ClearResolvers).await.map(|_| ())
     }
 
     pub async fn natlook(

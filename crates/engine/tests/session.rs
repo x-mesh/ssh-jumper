@@ -12,7 +12,7 @@ use ssh_jumper_core::logbuf::Level;
 use ssh_jumper_core::profile::SshConfig;
 use ssh_jumper_core::state::{OnExhausted, ReconnectPolicy, State};
 use ssh_jumper_engine::LogFn;
-use ssh_jumper_engine::session::{ConnectParams, HelperLauncher, Session, SessionConfig};
+use ssh_jumper_engine::session::{ConnectParams, DnsParams, HelperLauncher, Session, SessionConfig};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, UnixListener};
 use tokio::sync::watch;
@@ -151,6 +151,8 @@ fn params(jump: &[&str], cidrs: &[&str]) -> ConnectParams {
         },
         forwards: Vec::new(),
         cidrs: cidrs.iter().map(|s| s.to_string()).collect(),
+        exclude: Vec::new(),
+        dns: None,
         reconnect: ReconnectPolicy::default(),
     }
 }
@@ -169,7 +171,7 @@ async fn until(what: &str, check: impl Fn() -> bool) {
     panic!("{what} 조건이 맞지 않았습니다");
 }
 
-fn set_rules(req: &Request) -> (&[impl std::fmt::Debug], &[Ipv4Addr]) {
+fn set_rules(req: &Request) -> (&[impl std::fmt::Debug], &[ipnet::Ipv4Net]) {
     match req {
         Request::SetRules { cidrs, exclude, .. } => (cidrs, exclude),
         other => panic!("SetRules가 아닙니다: {other:?}"),
@@ -181,7 +183,9 @@ async fn connect_without_cidrs_skips_launcher_and_toggle_only_resends_rules() {
     let f = fixture("toggle").await;
     let mut state = f.session.subscribe();
 
-    f.session.connect(params(&[], &[])).await;
+    let mut p = params(&[], &[]);
+    p.exclude = vec!["10.0.5.0/24".into()];
+    f.session.connect(p).await;
     wait_for(&mut state, |s| *s == State::Connected).await;
     until("ssh 실행", || f.ssh_runs() == 1).await;
     assert_eq!(f.launches.load(Ordering::SeqCst), 0);
@@ -203,7 +207,14 @@ async fn connect_without_cidrs_skips_launcher_and_toggle_only_resends_rules() {
     assert_eq!(requests.len(), 3);
     let (first, exclude) = set_rules(&requests[0]);
     assert_eq!(first.len(), 1);
-    assert_eq!(exclude, [Ipv4Addr::LOCALHOST], "첫 홉 체인 target -> hopa -> hopb의 주소여야 합니다");
+    assert_eq!(
+        exclude,
+        [
+            "10.0.5.0/24".parse::<ipnet::Ipv4Net>().unwrap(),
+            ipnet::Ipv4Net::from(Ipv4Addr::LOCALHOST)
+        ],
+        "사용자 제외 대역 다음에 첫 홉 체인 target -> hopa -> hopb의 주소가 와야 합니다"
+    );
     assert_eq!(set_rules(&requests[1]).0.len(), 2);
     assert_eq!(requests[2], Request::Flush);
 
@@ -227,7 +238,7 @@ async fn jump_hosts_are_passed_to_the_first_hop_lookup() {
     until("set_rules", || !f.requests().is_empty()).await;
     assert_eq!(f.launches.load(Ordering::SeqCst), 1);
     let requests = f.requests();
-    assert_eq!(set_rules(&requests[0]).1, [Ipv4Addr::LOCALHOST]);
+    assert_eq!(set_rules(&requests[0]).1, [ipnet::Ipv4Net::from(Ipv4Addr::LOCALHOST)]);
     let dumps = fs::read_to_string(f.dir.join("dumps")).unwrap();
     assert!(dumps.lines().any(|l| l == "-G -J bob@hopb:22 -- target"), "{dumps}");
     assert!(dumps.lines().any(|l| l == "-G -- hopb"), "{dumps}");
@@ -316,4 +327,197 @@ async fn block_policy_keeps_rules_until_disconnect() {
     f.session.disconnect().await;
     assert_eq!(f.session.state(), State::Disconnected);
     until("flush", || f.requests().last() == Some(&Request::Flush)).await;
+}
+
+fn dns_params(cidrs: &[&str]) -> ConnectParams {
+    let mut p = params(&[], cidrs);
+    p.dns = Some(DnsParams {
+        server: "10.0.0.2:53".parse().unwrap(),
+        domains: vec!["corp.example.com".into(), "internal".into()],
+    });
+    p
+}
+
+fn clear_count(f: &Fixture) -> usize {
+    f.requests().iter().filter(|r| **r == Request::ClearResolvers).count()
+}
+
+#[tokio::test]
+async fn dns_is_set_at_connect_without_ranges_and_survives_range_toggles() {
+    let f = fixture("dns-toggle").await;
+    let mut state = f.session.subscribe();
+
+    f.session.connect(dns_params(&[])).await;
+    wait_for(&mut state, |s| *s == State::Connected).await;
+    assert_eq!(f.launches.load(Ordering::SeqCst), 1, "대역이 없어도 DNS 때문에 헬퍼를 띄웁니다");
+    until("resolver 설정", || !f.requests().is_empty()).await;
+    let requests = f.requests();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    let Request::SetResolvers { domains, port } = &requests[0] else {
+        panic!("SetResolvers가 아닙니다: {requests:?}")
+    };
+    assert_eq!(domains, &["corp.example.com", "internal"]);
+    assert!(*port >= 1024);
+
+    f.session.set_enabled(&["10.0.0.0/8".into()]).await.unwrap();
+    f.session.set_enabled(&[]).await.unwrap();
+    let requests = f.requests();
+    assert_eq!(requests.len(), 3, "{requests:?}");
+    assert!(matches!(requests[1], Request::SetRules { .. }));
+    assert_eq!(requests[2], Request::Flush);
+    assert_eq!(clear_count(&f), 0, "대역을 껐다고 resolver를 지우면 안 됩니다");
+    assert_eq!(f.session.state(), State::Connected);
+
+    f.session.disconnect().await;
+    assert_eq!(f.session.state(), State::Disconnected);
+    assert_eq!(f.requests().last(), Some(&Request::ClearResolvers));
+    assert_eq!(clear_count(&f), 1);
+    fs::write(f.marker(), "").unwrap();
+}
+
+#[tokio::test]
+async fn dns_is_set_before_rules() {
+    let f = fixture("dns-order").await;
+    let mut state = f.session.subscribe();
+
+    f.session.connect(dns_params(&["10.0.0.0/8"])).await;
+    wait_for(&mut state, |s| *s == State::Connected).await;
+    until("규칙", || f.requests().len() == 2).await;
+    let requests = f.requests();
+    assert!(matches!(requests[0], Request::SetResolvers { .. }), "{requests:?}");
+    assert!(matches!(requests[1], Request::SetRules { .. }), "{requests:?}");
+    f.session.disconnect().await;
+    fs::write(f.marker(), "").unwrap();
+}
+
+#[tokio::test]
+async fn block_policy_keeps_resolvers_until_disconnect() {
+    let mut f = fixture("dns-block").await;
+    let mut state = f.session.subscribe();
+    let mut p = dns_params(&["10.0.0.0/8"]);
+    p.reconnect = ReconnectPolicy {
+        max_retries: 1,
+        on_exhausted: OnExhausted::Block,
+    };
+
+    f.session.connect(p).await;
+    wait_for(&mut state, |s| *s == State::Connected).await;
+    drop(f.socks.take());
+    fs::write(f.marker(), "").unwrap();
+
+    wait_for(&mut state, |s| matches!(s, State::Blocked { .. })).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(clear_count(&f), 0, "차단 중에는 resolver를 남겨 질의가 실패하게 해야 합니다");
+
+    f.session.disconnect().await;
+    assert_eq!(f.requests().last(), Some(&Request::ClearResolvers));
+}
+
+#[tokio::test]
+async fn reconnecting_a_blocked_session_applies_edited_dns() {
+    let mut f = fixture("dns-block-edit").await;
+    let mut state = f.session.subscribe();
+    let block = ReconnectPolicy {
+        max_retries: 1,
+        on_exhausted: OnExhausted::Block,
+    };
+    let mut p = dns_params(&["10.0.0.0/8"]);
+    p.reconnect = block;
+    let socks_port = f.socks.as_ref().unwrap().local_addr().unwrap().port();
+
+    f.session.connect(p.clone()).await;
+    wait_for(&mut state, |s| *s == State::Connected).await;
+    drop(f.socks.take());
+    fs::write(f.marker(), "").unwrap();
+    wait_for(&mut state, |s| matches!(s, State::Blocked { .. })).await;
+
+    // 차단 중에 프로필의 DNS 도메인을 고친 뒤 다시 연결한다.
+    f.socks = Some(TcpListener::bind((Ipv4Addr::LOCALHOST, socks_port)).await.unwrap());
+    fs::remove_file(f.marker()).unwrap();
+    p.dns.as_mut().unwrap().domains = vec!["corp.example.com".into(), "lab.example.net".into()];
+    f.session.connect(p).await;
+    wait_for(&mut state, |s| *s == State::Connected).await;
+    until("새 resolver", || {
+        f.requests()
+            .iter()
+            .filter(|r| matches!(r, Request::SetResolvers { .. }))
+            .count()
+            == 2
+    })
+    .await;
+    let last = f
+        .requests()
+        .into_iter()
+        .filter_map(|r| match r {
+            Request::SetResolvers { domains, .. } => Some(domains),
+            _ => None,
+        })
+        .next_back()
+        .unwrap();
+    assert_eq!(last, ["corp.example.com", "lab.example.net"]);
+    assert_eq!(clear_count(&f), 0, "같은 프로필 재연결 중에는 resolver를 비우지 않아야 질의가 새지 않습니다");
+
+    f.session.disconnect().await;
+    fs::write(f.marker(), "").unwrap();
+}
+
+#[tokio::test]
+async fn release_policy_clears_resolvers_after_reconnects_are_exhausted() {
+    let mut f = fixture("dns-release").await;
+    let mut state = f.session.subscribe();
+    let mut p = dns_params(&[]);
+    p.reconnect = ReconnectPolicy {
+        max_retries: 0,
+        on_exhausted: OnExhausted::Release,
+    };
+
+    f.session.connect(p).await;
+    wait_for(&mut state, |s| *s == State::Connected).await;
+    drop(f.socks.take());
+    fs::write(f.marker(), "").unwrap();
+
+    wait_for(&mut state, |s| matches!(s, State::Error { .. })).await;
+    until("resolver 삭제", || clear_count(&f) == 1).await;
+}
+
+#[tokio::test]
+async fn latency_is_probed_while_connected_and_cleared_after_disconnect() {
+    use ssh_jumper_core::latency::Latency;
+    use tokio::io::AsyncReadExt;
+
+    let mut f = fixture("latency").await;
+    let listener = f.socks.take().unwrap();
+    let requested: Arc<Mutex<Vec<u16>>> = Arc::default();
+    let seen = requested.clone();
+    // ssh 준비 확인용 연결은 요청 없이 닫히므로 읽기 오류는 무시한다.
+    tokio::spawn(async move {
+        loop {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let seen = seen.clone();
+            tokio::spawn(async move {
+                let mut greeting = [0u8; 3];
+                if s.read_exact(&mut greeting).await.is_err() {
+                    return;
+                }
+                let _ = s.write_all(&[5, 0]).await;
+                let mut req = [0u8; 10];
+                if s.read_exact(&mut req).await.is_err() {
+                    return;
+                }
+                seen.lock().unwrap().push(u16::from_be_bytes([req[8], req[9]]));
+                let _ = s.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+                let mut rest = Vec::new();
+                let _ = s.read_to_end(&mut rest).await;
+            });
+        }
+    });
+    let mut state = f.session.subscribe();
+    f.session.connect(params(&[], &[])).await;
+    wait_for(&mut state, |s| *s == State::Connected).await;
+    until("지연 측정", || matches!(f.session.latency(), Latency::Ms(_))).await;
+    assert_eq!(requested.lock().unwrap()[0], 22, "포트가 0이면 22로 재야 합니다");
+
+    f.session.disconnect().await;
+    assert_eq!(f.session.latency(), Latency::Pending);
+    fs::write(f.marker(), "").unwrap();
 }

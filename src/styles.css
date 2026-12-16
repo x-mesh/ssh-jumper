@@ -171,6 +171,16 @@ select.sj-in {
 td.sj-indent {
   padding-left: var(--jk-space-7);
 }
+/* 긴 이름이 표를 넓혀 오른쪽 열을 밀어내지 않도록 자르고, 전체 이름은 title로 보여 준다. */
+.sj-host-name {
+  display: inline-block;
+  max-width: 280px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: bottom;
+  color: var(--jk-hint);
+}
 td.sj-wrap {
   width: 100%;
   white-space: normal;
@@ -195,6 +205,7 @@ td.sj-wrap {
 .sj-sec-head h3 {
   margin: 0;
   font-size: var(--jk-text-ui);
+  white-space: nowrap;
 }
 .sj-map {
   position: relative;
@@ -319,4 +330,57 @@ td.sj-wrap {
 }
 .sj-rows > div:first-child {
   border-top: 1px solid var(--jk-line-soft);
+}
+
+/* 신뢰 네트워크 목록은 설명 아래에 한 줄씩 쌓는다. */
+.jk-setting.sj-stack {
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--jk-space-2);
+}
+.sj-wrap-text {
+  overflow-wrap: anywhere;
+}
+.sj-trusted {
+  display: grid;
+  gap: var(--jk-space-1-5);
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+.sj-trusted li {
+  display: flex;
+  align-items: center;
+  gap: var(--jk-space-2);
+}
+.sj-trusted li > button {
+  margin-left: auto;
+}
+.sj-trusted-label {
+  overflow-wrap: anywhere;
+}
+
+/* 서버 경로 표에서 찾은 대역 후보 */
+.sj-suggest {
+  display: grid;
+  gap: var(--jk-space-1);
+  padding: var(--jk-space-3);
+  border: 1px dashed var(--jk-line-strong);
+  border-radius: var(--jk-radius);
+}
+.sj-suggest-head {
+  display: flex;
+  align-items: center;
+  gap: var(--jk-space-3);
+  margin-bottom: var(--jk-space-1);
+}
+.sj-suggest-head > :last-child {
+  margin-left: auto;
+}
+.sj-suggest-row {
+  display: grid;
+  grid-template-columns: 160px 1fr auto;
+  align-items: center;
+  gap: var(--jk-space-3);
+  min-height: var(--jk-control);
 }

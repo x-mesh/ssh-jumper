@@ -1,5 +1,6 @@
 import {
   errorText,
+  getCurrentNetwork,
   getLoginItem,
   getSettings,
   listProfiles,
@@ -8,6 +9,8 @@ import {
   saveSettings,
   setLoginItem,
   type AppSettings,
+  type AutoConnectMode,
+  type CurrentNetwork,
   type Forward,
   type LanguageSetting,
   type LoginItemStatus,
@@ -19,6 +22,7 @@ import { esc, icon, stateLabel, STATE_TAG } from "../format";
 import { loadLang, t } from "../i18n";
 import type { View } from "./status";
 
+const NETWORK_REFRESH_MS = 5000;
 const NODE_MIN_W = 132;
 const NODE_MAX_W = 188;
 const COL_GAP = 28;
@@ -124,6 +128,10 @@ function renderMap(
 
     const destLines = [
       ...p.cidrs.map((c) => (c.enabled ? line(c.cidr, "sj-mono") : line(t("map.cidrOff", { cidr: c.cidr }), "sj-mono sj-off"))),
+      ...(p.exclude ?? []).map((c) => line(t("map.excluded", { cidr: c }), "sj-mono sj-off")),
+      ...(p.dns?.domains.length
+        ? [line(t("map.dns", { domains: p.dns.domains.join(", "), server: p.dns.server }), "sj-mono")]
+        : []),
       ...p.forwards.map((f) => line(forwardText(f), "sj-mono")),
     ];
     if (!destLines.length) destLines.push(line(t("map.noDest"), "sj-off"));
@@ -223,6 +231,32 @@ export function mountSettings(
           </div>
         </section>
 
+        <section class="sj-sec" aria-labelledby="se-auto-title">
+          <div class="sj-sec-head"><h3 id="se-auto-title">${t("settings.autoTitle")}</h3><span class="jk-hint">${t("settings.autoSub")}</span></div>
+          <div class="jk-settings sj-rows">
+            <div class="jk-setting">
+              <div><b>${t("settings.autoMode")}</b><p>${t("settings.autoModeHelp")}</p><p id="se-auto-pw">${t("settings.autoPasswordHelp")}</p></div>
+              <select class="jk-select jk-select-s" id="se-auto-mode" aria-label="${t("settings.autoMode")}" aria-describedby="se-auto-pw" disabled>
+                <option value="off">${t("settings.autoOff")}</option>
+                <option value="launch">${t("settings.autoLaunch")}</option>
+                <option value="network">${t("settings.autoNetwork")}</option>
+              </select>
+            </div>
+            <div class="jk-setting">
+              <div><b>${t("settings.autoProfile")}</b><p>${t("settings.autoProfileHelp")}</p></div>
+              <select class="jk-select jk-select-s" id="se-auto-profile" aria-label="${t("settings.autoProfile")}" disabled></select>
+            </div>
+            <div class="jk-setting">
+              <div><b>${t("settings.netCurrent")}</b><p id="se-net-line" class="sj-wrap-text"></p></div>
+              <button type="button" class="jk-btn jk-btn-soft" id="se-net-add" disabled>${icon("plus")} ${t("settings.netAdd")}</button>
+            </div>
+            <div class="jk-setting sj-stack">
+              <div><b>${t("settings.trusted")}</b><p>${t("settings.trustedHelp")}</p></div>
+              <ul class="sj-trusted" id="se-trusted"></ul>
+            </div>
+          </div>
+        </section>
+
         <section class="sj-sec" aria-labelledby="se-drop-title">
           <div class="sj-sec-head"><h3 id="se-drop-title">${t("settings.dropTitle")}</h3><span class="jk-hint">${t("settings.dropSub")}</span></div>
           <div class="jk-settings sj-rows">
@@ -254,10 +288,19 @@ export function mountSettings(
   const exhausted = root.querySelector<HTMLElement>("#se-exhausted")!;
   const exhaustedHelp = root.querySelector<HTMLElement>("#se-exhausted-help")!;
   const result = root.querySelector<HTMLElement>("#se-result")!;
+  const autoMode = root.querySelector<HTMLSelectElement>("#se-auto-mode")!;
+  const autoProfile = root.querySelector<HTMLSelectElement>("#se-auto-profile")!;
+  const netLine = root.querySelector<HTMLElement>("#se-net-line")!;
+  const netAdd = root.querySelector<HTMLButtonElement>("#se-net-add")!;
+  const trustedList = root.querySelector<HTMLElement>("#se-trusted")!;
 
   let profiles: Profile[] = [];
   const hops = new Map<string, Hop[] | string>();
   let settings: AppSettings | null = null;
+  let network: CurrentNetwork | null = null;
+  let networkError = "";
+  let networkLoading = false;
+  let networkAt = 0;
 
   const showResult = (text: string, error = false) => {
     result.className = error ? "jk-error" : "jk-hint";
@@ -277,6 +320,63 @@ export function mountSettings(
     [language, notify, retries, ...exhausted.querySelectorAll("button")].forEach((el) => {
       (el as HTMLInputElement).disabled = false;
     });
+    renderAuto();
+  };
+
+  const isTrusted = (n: CurrentNetwork) =>
+    !!settings?.auto_connect.trusted.some((x) => x.gateway_ip === n.gateway_ip && x.gateway_mac === n.gateway_mac);
+
+  const renderAuto = () => {
+    if (!settings) return;
+    const auto = settings.auto_connect;
+    autoMode.value = auto.mode;
+    autoMode.disabled = false;
+    const known = profiles.some((p) => p.id === auto.profile_id);
+    autoProfile.innerHTML =
+      (known ? "" : `<option value="">${t("settings.autoProfilePick")}</option>`) +
+      profiles.map((p) => `<option value="${esc(p.id)}">${esc(p.name)}</option>`).join("");
+    autoProfile.value = known ? (auto.profile_id ?? "") : "";
+    autoProfile.disabled = auto.mode === "off";
+
+    if (networkError) {
+      netLine.className = "jk-error sj-wrap-text";
+      netLine.innerHTML = `${icon("info", "jk-i-s")} ${esc(t("settings.netFailed", { error: networkError }))}`;
+    } else if (!network) {
+      netLine.className = "sj-wrap-text";
+      netLine.textContent = t("settings.netNone");
+    } else {
+      netLine.className = "sj-wrap-text";
+      const trust = isTrusted(network) ? t("settings.netTrusted") : t("settings.netUntrusted");
+      netLine.textContent = `${t("settings.netLine", { ip: network.gateway_ip, mac: network.gateway_mac, iface: network.interface })} · ${trust}`;
+    }
+    netAdd.disabled = !network || isTrusted(network);
+
+    trustedList.innerHTML = auto.trusted.length
+      ? auto.trusted
+          .map((n, i) => {
+            const now = network && network.gateway_ip === n.gateway_ip && network.gateway_mac === n.gateway_mac;
+            return `<li><span class="sj-mono sj-trusted-label" title="${esc(`${n.gateway_ip} ${n.gateway_mac}`)}">${esc(n.label)}</span>${
+              now ? ` <span class="jk-tag jk-tag-green">${t("settings.trustedNow")}</span>` : ""
+            }<button type="button" class="jk-btn jk-btn-icon" data-i="${i}" aria-label="${esc(t("settings.trustedDelete", { label: n.label }))}">${icon("close")}</button></li>`;
+          })
+          .join("")
+      : `<li class="jk-hint">${t("settings.trustedEmpty")}</li>`;
+  };
+
+  const loadNetwork = async () => {
+    if (networkLoading) return;
+    networkLoading = true;
+    try {
+      network = await getCurrentNetwork();
+      networkError = "";
+    } catch (e) {
+      network = null;
+      networkError = errorText(e);
+    } finally {
+      networkLoading = false;
+      networkAt = Date.now();
+      renderAuto();
+    }
   };
 
   const renderLogin = (status: LoginItemStatus) => {
@@ -325,6 +425,40 @@ export function mountSettings(
     }
     onLanguageChange();
   });
+  autoMode.addEventListener("change", () => {
+    if (!settings) return;
+    const mode = autoMode.value as AutoConnectMode;
+    let profileId = settings.auto_connect.profile_id;
+    if (mode !== "off" && !profiles.some((p) => p.id === profileId)) {
+      profileId = profiles[0]?.id ?? null;
+      if (profileId === null) {
+        autoMode.value = settings.auto_connect.mode;
+        showResult(t("settings.autoNeedProfile"), true);
+        return;
+      }
+    }
+    void save({ ...settings, auto_connect: { ...settings.auto_connect, mode, profile_id: profileId } });
+  });
+  autoProfile.addEventListener("change", () => {
+    if (!settings || !autoProfile.value) return;
+    void save({ ...settings, auto_connect: { ...settings.auto_connect, profile_id: autoProfile.value } });
+  });
+  netAdd.addEventListener("click", () => {
+    if (!settings || !network || isTrusted(network)) return;
+    const entry = {
+      gateway_ip: network.gateway_ip,
+      gateway_mac: network.gateway_mac,
+      label: `${network.gateway_ip} (${network.gateway_mac.slice(0, 8)})`,
+    };
+    void save({ ...settings, auto_connect: { ...settings.auto_connect, trusted: [...settings.auto_connect.trusted, entry] } });
+  });
+  trustedList.addEventListener("click", (event) => {
+    const button = (event.target as HTMLElement).closest<HTMLButtonElement>("button[data-i]");
+    if (!button || !settings) return;
+    const index = Number(button.dataset.i);
+    const trusted = settings.auto_connect.trusted.filter((_, i) => i !== index);
+    void save({ ...settings, auto_connect: { ...settings.auto_connect, trusted } });
+  });
   notify.addEventListener("change", () => {
     if (settings) void save({ ...settings, notify: notify.checked });
   });
@@ -361,6 +495,7 @@ export function mountSettings(
       map.innerHTML = `<p class="jk-error">${icon("info", "jk-i-s")} ${esc(t("map.profilesFailed", { error: errorText(e) }))}</p>`;
       return;
     }
+    renderAuto();
     // 프로필에 경유 호스트를 적지 않았으면 ssh가 설정 파일의 ProxyJump를 쓰므로 그 값을 보여 준다.
     await Promise.all(
       profiles.map(async (p) => {
@@ -380,6 +515,7 @@ export function mountSettings(
   };
 
   void loadMap();
+  void loadNetwork();
   void getSettings()
     .then((s) => {
       settings = s;
@@ -393,6 +529,8 @@ export function mountSettings(
   let lastKey = "";
   return {
     update: () => {
+      // 프로세스를 띄워 읽으므로 상태 폴링마다 부르지 않고 몇 초에 한 번만 읽는다.
+      if (Date.now() - networkAt > NETWORK_REFRESH_MS) void loadNetwork();
       const s = getStatus();
       const key = `${s?.state}|${s?.profile_id}`;
       if (key !== lastKey && profiles.length) {

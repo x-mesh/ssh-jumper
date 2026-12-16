@@ -5,11 +5,13 @@ use std::sync::{Arc, Mutex};
 
 use ssh_jumper_core::accounting::BucketSnapshot;
 use ssh_jumper_core::i18n::{L10n, LanguagePref};
+use ssh_jumper_core::latency::Latency;
 use ssh_jumper_core::profile::{CidrEntry, Profile, SshConfig};
-use ssh_jumper_core::settings::AppSettings;
+use ssh_jumper_core::network::{CurrentNetwork, Starter};
+use ssh_jumper_core::settings::{AppSettings, AutoConnect, AutoConnectMode, TrustedNetwork};
 use ssh_jumper_core::state::{OnExhausted, ReconnectPolicy, State};
-use ssh_jumper_engine::session::ConnectParams;
-use ssh_jumper_lib::app_core::{AppCore, AppError};
+use ssh_jumper_engine::session::{ConnectParams, DnsParams};
+use ssh_jumper_lib::app_core::{AppCore, AppError, AutoOutcome};
 use ssh_jumper_lib::logfile::AppLog;
 use ssh_jumper_lib::session::{BoxFuture, Engine};
 
@@ -25,6 +27,8 @@ struct FakeEngine {
     calls: Mutex<Vec<Call>>,
     state: Mutex<State>,
     policies: Mutex<Vec<ReconnectPolicy>>,
+    dns: Mutex<Vec<Option<DnsParams>>>,
+    latency: Mutex<Latency>,
 }
 
 impl FakeEngine {
@@ -33,6 +37,8 @@ impl FakeEngine {
             calls: Mutex::new(Vec::new()),
             state: Mutex::new(State::Disconnected),
             policies: Mutex::new(Vec::new()),
+            dns: Mutex::new(Vec::new()),
+            latency: Mutex::new(Latency::Pending),
         })
     }
 
@@ -53,6 +59,7 @@ impl Engine for FakeEngine {
                 .unwrap()
                 .push(Call::Connect(params.ssh.host, params.cidrs));
             self.policies.lock().unwrap().push(params.reconnect);
+            self.dns.lock().unwrap().push(params.dns);
             *self.state.lock().unwrap() = State::Connected;
             Ok(())
         })
@@ -74,6 +81,10 @@ impl Engine for FakeEngine {
 
     fn state(&self) -> State {
         self.state.lock().unwrap().clone()
+    }
+
+    fn latency(&self) -> Latency {
+        *self.latency.lock().unwrap()
     }
 
     fn reset_traffic(&self) {
@@ -129,6 +140,8 @@ fn profile(id: &str, host: &str, cidrs: &[(&str, bool)]) -> Profile {
             })
             .collect(),
         forwards: vec![],
+        exclude: vec![],
+        dns: None,
     }
 }
 
@@ -363,4 +376,190 @@ async fn connect_uses_the_saved_reconnect_policy() {
     core.connect("a").await.unwrap();
 
     assert_eq!(*engine.policies.lock().unwrap(), vec![ReconnectPolicy::default(), policy]);
+}
+
+#[tokio::test]
+async fn profile_dns_is_passed_to_the_engine_normalized() {
+    use ssh_jumper_core::profile::DnsConfig;
+    let (core, engine, _root) = setup("dns");
+    let mut with_dns = profile("a", "hostA", &[]);
+    with_dns.dns = Some(DnsConfig {
+        server: "10.0.0.2:5353".into(),
+        domains: vec!["Corp.Example.com".into(), "internal".into()],
+    });
+    let mut no_domains = profile("b", "hostB", &[]);
+    no_domains.dns = Some(DnsConfig {
+        server: "10.0.0.2".into(),
+        domains: vec![],
+    });
+    core.save_profile(with_dns).unwrap();
+    core.save_profile(no_domains).unwrap();
+
+    core.connect("a").await.unwrap();
+    core.connect("b").await.unwrap();
+
+    let seen = engine.dns.lock().unwrap().clone();
+    let dns = seen[0].as_ref().expect("도메인이 있으면 DNS를 넘깁니다");
+    assert_eq!(dns.server, "10.0.0.2:5353".parse().unwrap());
+    assert_eq!(dns.domains, ["corp.example.com", "internal"]);
+    assert!(seen[1].is_none(), "도메인이 없으면 DNS를 쓰지 않습니다");
+}
+
+#[tokio::test]
+async fn status_reports_latency_only_while_connected() {
+    let (core, engine, _root) = setup("latency");
+    core.save_profile(profile("a", "hostA", &[("10.0.0.0/8", true)])).unwrap();
+    core.connect("a").await.unwrap();
+    assert_eq!(core.get_status().unwrap().latency_state, "pending");
+
+    *engine.latency.lock().unwrap() = Latency::Ms(42);
+    let status = core.get_status().unwrap();
+    assert_eq!((status.latency_ms, status.latency_state.as_str()), (Some(42), "ok"));
+
+    *engine.latency.lock().unwrap() = Latency::Timeout;
+    let status = core.get_status().unwrap();
+    assert_eq!((status.latency_ms, status.latency_state.as_str()), (None, "timeout"));
+
+    *engine.latency.lock().unwrap() = Latency::Unavailable;
+    assert_eq!(core.get_status().unwrap().latency_state, "unavailable");
+
+    // 연결이 끊기면 이전 값이 엔진에 남아 있어도 보이지 않는다.
+    *engine.latency.lock().unwrap() = Latency::Ms(42);
+    core.disconnect().await;
+    let status = core.get_status().unwrap();
+    assert_eq!((status.latency_ms, status.latency_state.as_str()), (None, "pending"));
+}
+
+fn network(ip: &str, mac: &str) -> CurrentNetwork {
+    CurrentNetwork { gateway_ip: ip.into(), gateway_mac: mac.into(), interface: "en0".into() }
+}
+
+fn auto_settings(mode: AutoConnectMode, trusted: &[CurrentNetwork]) -> AppSettings {
+    AppSettings {
+        auto_connect: AutoConnect {
+            mode,
+            profile_id: Some("a".into()),
+            trusted: trusted
+                .iter()
+                .map(|n| TrustedNetwork {
+                    gateway_ip: n.gateway_ip.clone(),
+                    gateway_mac: n.gateway_mac.clone(),
+                    label: String::new(),
+                })
+                .collect(),
+        },
+        ..AppSettings::default()
+    }
+}
+
+const HOME_NET: (&str, &str) = ("10.9.0.1", "aa:bb:cc:dd:ee:01");
+const CAFE_NET: (&str, &str) = ("192.168.0.1", "a4:83:e7:01:02:03");
+
+#[tokio::test]
+async fn auto_connect_follows_trust_and_never_fights_the_user() {
+    let (core, engine, _root) = setup("auto");
+    core.save_profile(profile("a", "hostA", &[("10.0.0.0/8", true)])).unwrap();
+    let home = network(HOME_NET.0, HOME_NET.1);
+    let cafe = network(CAFE_NET.0, CAFE_NET.1);
+    core.save_settings(&auto_settings(AutoConnectMode::Network, std::slice::from_ref(&home))).unwrap();
+    let mut previous = None;
+
+    // 시작할 때 신뢰하지 않는 네트워크면 연결한다.
+    let out = core.auto_connect_step(Some(&cafe), &mut previous).await.unwrap();
+    assert_eq!(out, AutoOutcome::Connected { profile: "name-a".into() });
+    assert_eq!(core.started_by(), Some(Starter::Auto));
+    assert_eq!(engine.calls(), vec![Call::Connect("hostA".into(), vec!["10.0.0.0/8".into()])]);
+
+    // 같은 네트워크에서는 아무것도 하지 않고, 기본 경로가 잠시 없어져도 그대로다.
+    assert_eq!(core.auto_connect_step(Some(&cafe), &mut previous).await.unwrap(), AutoOutcome::Nothing);
+    assert_eq!(core.auto_connect_step(None, &mut previous).await.unwrap(), AutoOutcome::Nothing);
+    assert_eq!(core.auto_connect_step(Some(&cafe), &mut previous).await.unwrap(), AutoOutcome::Nothing);
+    assert_eq!(engine.calls().len(), 1);
+
+    // 신뢰 네트워크로 옮기면 자동으로 시작한 연결을 끊는다.
+    assert_eq!(core.auto_connect_step(Some(&home), &mut previous).await.unwrap(), AutoOutcome::Disconnected);
+    assert_eq!(engine.calls()[1], Call::Disconnect);
+    assert_eq!(core.started_by(), None);
+
+    // 직접 끊으면 같은 네트워크에서 다시 연결하지 않고, 네트워크가 바뀌면 다시 연결한다.
+    assert_eq!(core.auto_connect_step(Some(&cafe), &mut previous).await.unwrap(), AutoOutcome::Connected { profile: "name-a".into() });
+    core.disconnect().await;
+    assert_eq!(core.auto_connect_step(Some(&cafe), &mut previous).await.unwrap(), AutoOutcome::Nothing);
+    assert_eq!(core.auto_connect_step(Some(&home), &mut previous).await.unwrap(), AutoOutcome::Nothing);
+    assert!(matches!(
+        core.auto_connect_step(Some(&cafe), &mut previous).await.unwrap(),
+        AutoOutcome::Connected { .. }
+    ));
+
+    // 직접 연결한 연결은 신뢰 네트워크로 옮겨도 끊지 않는다.
+    core.connect("a").await.unwrap();
+    assert_eq!(core.started_by(), Some(Starter::Manual));
+    assert_eq!(core.auto_connect_step(Some(&home), &mut previous).await.unwrap(), AutoOutcome::Nothing);
+    assert_eq!(engine.state(), State::Connected);
+}
+
+#[tokio::test]
+async fn launch_mode_connects_once_and_off_does_nothing() {
+    let (core, engine, _root) = setup("auto-launch");
+    core.save_profile(profile("a", "hostA", &[])).unwrap();
+    let cafe = network(CAFE_NET.0, CAFE_NET.1);
+    let mut previous = None;
+
+    core.save_settings(&auto_settings(AutoConnectMode::Off, &[])).unwrap();
+    assert_eq!(core.auto_connect_step(Some(&cafe), &mut previous).await.unwrap(), AutoOutcome::Nothing);
+    assert!(engine.calls().is_empty());
+
+    // 꺼져 있는 동안에도 네트워크는 기억하므로, 나중에 켜도 시작 때 한 번 연결하는 동작이 되살아나지 않는다.
+    core.save_settings(&auto_settings(AutoConnectMode::Launch, &[])).unwrap();
+    assert_eq!(core.auto_connect_step(Some(&cafe), &mut previous).await.unwrap(), AutoOutcome::Nothing);
+
+    let mut fresh = None;
+    assert!(matches!(
+        core.auto_connect_step(Some(&cafe), &mut fresh).await.unwrap(),
+        AutoOutcome::Connected { .. }
+    ));
+    core.disconnect().await;
+    let other = network("172.16.0.1", "11:22:33:44:55:66");
+    assert_eq!(core.auto_connect_step(Some(&other), &mut fresh).await.unwrap(), AutoOutcome::Nothing);
+}
+
+#[tokio::test]
+async fn saving_auto_connect_requires_an_existing_profile() {
+    let (core, _engine, _root) = setup("auto-validate");
+    let err = core.save_settings(&auto_settings(AutoConnectMode::Network, &[])).unwrap_err();
+    assert!(matches!(err, AppError::InvalidSettings(_)), "{err:?}");
+    core.save_profile(profile("a", "hostA", &[])).unwrap();
+    core.save_settings(&auto_settings(AutoConnectMode::Network, &[])).unwrap();
+    assert_eq!(core.get_settings().unwrap().auto_connect.mode, AutoConnectMode::Network);
+    core.save_settings(&AppSettings::default()).unwrap();
+}
+
+#[tokio::test]
+async fn a_failed_auto_connect_is_not_retried_on_the_same_network() {
+    let (core, engine, root) = setup("auto-missing");
+    // 다른 앱 버전이나 손으로 고친 파일처럼, 없는 프로필을 가리키는 설정이 디스크에 있는 경우.
+    let settings = serde_json::to_string(&auto_settings(AutoConnectMode::Network, &[])).unwrap();
+    fs::create_dir_all(root.join("config")).unwrap();
+    fs::write(root.join("config").join(ssh_jumper_core::settings::SETTINGS_FILE), settings).unwrap();
+    let cafe = network(CAFE_NET.0, CAFE_NET.1);
+    let mut previous = None;
+    assert!(core.auto_connect_step(Some(&cafe), &mut previous).await.is_err());
+    assert_eq!(core.auto_connect_step(Some(&cafe), &mut previous).await.unwrap(), AutoOutcome::Nothing);
+    assert!(engine.calls().is_empty());
+}
+
+#[tokio::test]
+async fn deleting_the_auto_connect_profile_turns_auto_connect_off() {
+    let (core, _engine, _root) = setup("auto-delete");
+    core.save_profile(profile("a", "hostA", &[])).unwrap();
+    core.save_profile(profile("b", "hostB", &[])).unwrap();
+    core.save_settings(&auto_settings(AutoConnectMode::Network, &[])).unwrap();
+    core.delete_profile("b").unwrap();
+    assert_eq!(core.get_settings().unwrap().auto_connect.mode, AutoConnectMode::Network);
+    core.delete_profile("a").unwrap();
+    let auto = core.get_settings().unwrap().auto_connect;
+    assert_eq!(auto.mode, AutoConnectMode::Off);
+    assert_eq!(auto.profile_id, None);
+    // 꺼진 뒤에는 다른 설정도 다시 저장할 수 있어야 한다.
+    core.save_settings(&core.get_settings().unwrap()).unwrap();
 }

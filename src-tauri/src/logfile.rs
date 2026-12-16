@@ -22,15 +22,38 @@ fn level_name(level: Level) -> &'static str {
     }
 }
 
+/// 시작할 때마다 새 파일을 쓰되, 이전 실행의 로그는 `.1`~`.{KEEP}`로 밀어 남긴다.
+pub const KEEP: usize = 3;
+
+fn rotated(path: &Path, n: usize) -> std::path::PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(".{n}"));
+    name.into()
+}
+
+fn rotate(path: &Path) -> std::io::Result<()> {
+    for n in (1..KEEP).rev() {
+        let from = rotated(path, n);
+        if from.exists() {
+            fs::rename(&from, rotated(path, n + 1))?;
+        }
+    }
+    if path.exists() {
+        fs::rename(path, rotated(path, 1))?;
+    }
+    Ok(())
+}
+
 fn open_fresh(path: &Path) -> std::io::Result<File> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir)?;
     }
+    rotate(path)?;
     File::create(path)
 }
 
 impl AppLog {
-    /// 기존 내용을 지우고 파일을 새로 만든다. 열 수 없으면 오류 한 줄을
+    /// 이전 파일을 밀어 두고 새로 만든다. 열 수 없으면 오류 한 줄을
     /// 메모리 로그에만 남기고 파일 기록 없이 계속한다.
     pub fn open(path: &Path) -> Self {
         let mut buffer = LogBuffer::new();

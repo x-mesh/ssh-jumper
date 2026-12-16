@@ -1,6 +1,8 @@
 use ssh_jumper_core::i18n::{L10n, Localize};
 use ssh_jumper_core::logbuf::LogEntry;
-use ssh_jumper_core::profile::Profile;
+use ssh_jumper_core::network::CurrentNetwork;
+use ssh_jumper_core::profile::{Profile, SshConfig};
+use ssh_jumper_core::routes::RouteCandidate;
 use ssh_jumper_core::settings::AppSettings;
 use ssh_jumper_core::ssh_args::HostDefaults;
 use tauri::State;
@@ -46,6 +48,14 @@ pub async fn resolve_ssh_host(
     core.resolve_ssh_host(&alias, config_file.as_deref())
         .await
         .map_err(|e| user_message(&core, e))
+}
+
+#[tauri::command]
+pub async fn suggest_routes(
+    core: State<'_, AppCore>,
+    ssh: SshConfig,
+) -> Result<Vec<RouteCandidate>, String> {
+    core.suggest_routes(&ssh).await.map_err(|e| user_message(&core, e))
 }
 
 #[tauri::command]
@@ -138,4 +148,14 @@ pub fn set_login_item(core: State<'_, AppCore>, enabled: bool) -> Result<LoginIt
 #[tauri::command]
 pub fn get_language(core: State<'_, AppCore>) -> &'static str {
     core.lang().code()
+}
+
+/// 지금 네트워크. 기본 경로가 없거나 게이트웨이 MAC을 아직 모르면 `None`이다.
+#[tauri::command]
+pub async fn get_current_network(core: State<'_, AppCore>) -> Result<Option<CurrentNetwork>, String> {
+    match crate::netinfo::current_network().await {
+        Ok(network) => Ok(Some(network)),
+        Err(e) if e.is_unavailable() => Ok(None),
+        Err(e) => Err(user_message(&core, e)),
+    }
 }

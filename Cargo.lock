@@ -2921,6 +2921,7 @@ dependencies = [
 name = "ssh-jumper-engine"
 version = "0.1.0"
 dependencies = [
+ "ipnet",
  "serde_json",
  "ssh-jumper-core",
  "thiserror 2.0.21",

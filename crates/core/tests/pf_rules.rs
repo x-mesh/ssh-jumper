@@ -1,5 +1,3 @@
-use std::net::Ipv4Addr;
-
 use ipnet::Ipv4Net;
 use ssh_jumper_core::pf_rules::*;
 
@@ -12,13 +10,14 @@ fn renders_in_order() {
     let rules = render(
         &[net("10.0.0.0/8"), net("172.16.0.0/12")],
         12300,
-        &[Ipv4Addr::new(203, 0, 113, 5)],
+        &[net("203.0.113.5/32"), net("10.0.5.0/24")],
     );
     let expected = "\
 rdr pass on lo0 inet proto tcp from ! 127.0.0.1 to 10.0.0.0/8 -> 127.0.0.1 port 12300
 rdr pass on lo0 inet proto tcp from ! 127.0.0.1 to 172.16.0.0/12 -> 127.0.0.1 port 12300
 pass out quick inet proto tcp to 127.0.0.0/8
-pass out quick inet proto tcp to 203.0.113.5
+pass out quick inet proto tcp to 203.0.113.5/32
+pass out quick inet proto tcp to 10.0.5.0/24
 pass out quick route-to lo0 inet proto tcp to 10.0.0.0/8 keep state
 pass out quick route-to lo0 inet proto tcp to 172.16.0.0/12 keep state
 ";
@@ -27,7 +26,7 @@ pass out quick route-to lo0 inet proto tcp to 172.16.0.0/12 keep state
 
 #[test]
 fn no_cidrs_renders_empty() {
-    assert_eq!(render(&[], 12300, &[Ipv4Addr::new(1, 2, 3, 4)]), "");
+    assert_eq!(render(&[], 12300, &[net("1.2.3.4/32")]), "");
 }
 
 #[test]

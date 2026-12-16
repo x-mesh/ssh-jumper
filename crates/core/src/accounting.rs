@@ -125,6 +125,7 @@ impl Bucket {
                 let (bytes_out, bytes_in, active, total) = c.load();
                 HostSnapshot {
                     ip: ip.to_string(),
+                    name: None,
                     bytes_out,
                     bytes_in,
                     active,
@@ -183,6 +184,8 @@ impl Drop for ConnGuard {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostSnapshot {
     pub ip: String,
+    /// DNS 릴레이가 본 이름. 집계표는 모르므로 세션이 채운다.
+    pub name: Option<String>,
     pub bytes_out: u64,
     pub bytes_in: u64,
     pub active: u64,

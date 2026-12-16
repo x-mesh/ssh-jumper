@@ -1,13 +1,17 @@
 use std::collections::VecDeque;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::PathBuf;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
+
+use ipnet::Ipv4Net;
 
 use ssh_jumper_core::accounting::{BucketSnapshot, Table};
 use ssh_jumper_core::cidr::{self, CidrError, ValidatedSet};
+use ssh_jumper_core::hostnames::HostNames;
 use ssh_jumper_core::i18n::L10n;
 use ssh_jumper_core::ipc::MAX_EXCLUDE;
+use ssh_jumper_core::latency::Latency;
 use ssh_jumper_core::logbuf::Level;
 use ssh_jumper_core::profile::{Forward, SshConfig};
 use ssh_jumper_core::ssh_args::{self, FirstHop};
@@ -16,7 +20,9 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 
 use crate::LogFn;
+use crate::dns::DnsRelay;
 use crate::helper_client::{HelperClient, HelperError};
+use crate::latency::{self, PROBE_INTERVAL, PROBE_TIMEOUT, SharedLatency};
 use crate::proxy::{Proxy, SharedTable};
 use crate::ssh::{self, EventFn, SshEvent, Supervisor};
 
@@ -24,6 +30,8 @@ pub const MAX_HOP_DEPTH: usize = 8;
 const HELPER_CONNECT_ATTEMPTS: u32 = 100;
 const HELPER_CONNECT_INTERVAL: Duration = Duration::from_millis(100);
 const SOURCE: &str = "session";
+/// 서버의 ssh 포트를 프로필이 비워 둘 때(0) 쓰는 기본값.
+const DEFAULT_SSH_PORT: u16 = 22;
 
 /// 관리자 권한 헬퍼를 띄운다. 이미 떠 있는지는 구현이 판단한다.
 pub trait HelperLauncher: Send + Sync + 'static {
@@ -38,12 +46,22 @@ pub struct SessionConfig {
     pub socks_port: u16,
 }
 
+/// 검증을 마친 도메인별 DNS 설정.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DnsParams {
+    pub server: SocketAddrV4,
+    pub domains: Vec<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ConnectParams {
     pub ssh: SshConfig,
     pub forwards: Vec<Forward>,
     /// 켜진 대역만 담는다.
     pub cidrs: Vec<String>,
+    /// 켜진 대역 안에서 터널로 보내지 않을 대역.
+    pub exclude: Vec<String>,
+    pub dns: Option<DnsParams>,
     pub reconnect: ReconnectPolicy,
 }
 
@@ -61,6 +79,8 @@ pub struct Session {
     tx: mpsc::UnboundedSender<Msg>,
     state: watch::Receiver<State>,
     table: SharedTable,
+    names: Arc<HostNames>,
+    latency: SharedLatency,
     task: JoinHandle<()>,
 }
 
@@ -76,6 +96,8 @@ impl Session {
         let (tx, rx) = mpsc::unbounded_channel();
         let (state_tx, state) = watch::channel(State::Disconnected);
         let table: SharedTable = Arc::new(RwLock::new(Arc::new(Table::new(&[]))));
+        let names = Arc::new(HostNames::default());
+        let latency: SharedLatency = Arc::new(Mutex::new(Latency::Pending));
         let actor = Actor {
             cfg: config,
             launcher,
@@ -87,17 +109,24 @@ impl Session {
             params: None,
             enabled: empty_set(),
             table: table.clone(),
+            names: names.clone(),
+            latency: latency.clone(),
+            prober: None,
             helper: None,
             proxy: None,
             supervisor: None,
             exclude: Vec::new(),
             installed: false,
+            relay: None,
+            resolvers_set: None,
         };
         let task = tokio::spawn(actor.run(rx));
         Self {
             tx,
             state,
             table,
+            names,
+            latency,
             task,
         }
     }
@@ -106,12 +135,22 @@ impl Session {
         self.state.borrow().clone()
     }
 
+    /// 연결된 동안 마지막으로 잰 터널 왕복 시간.
+    pub fn latency(&self) -> Latency {
+        *self.latency.lock().expect("지연 잠금이 오염되었습니다")
+    }
+
     pub fn subscribe(&self) -> watch::Receiver<State> {
         self.state.clone()
     }
 
+    /// IP 행에는 DNS 릴레이가 본 이름을 붙인다.
     pub fn snapshot(&self) -> Vec<BucketSnapshot> {
-        self.table.read().expect("집계표 잠금이 오염되었습니다").snapshot()
+        let mut buckets = self.table.read().expect("집계표 잠금이 오염되었습니다").snapshot();
+        for host in buckets.iter_mut().flat_map(|b| b.hosts.iter_mut()) {
+            host.name = host.ip.parse().ok().and_then(|ip| self.names.get(ip));
+        }
+        buckets
     }
 
     pub fn reset_traffic(&self) {
@@ -160,11 +199,27 @@ struct Actor<L> {
     params: Option<ConnectParams>,
     enabled: ValidatedSet,
     table: SharedTable,
+    names: Arc<HostNames>,
+    latency: SharedLatency,
+    /// 연결된 동안만 도는 지연 측정 작업.
+    prober: Option<JoinHandle<()>>,
     helper: Option<Arc<HelperClient>>,
     proxy: Option<Proxy>,
     supervisor: Option<Supervisor>,
-    exclude: Vec<Ipv4Addr>,
+    exclude: Vec<Ipv4Net>,
     installed: bool,
+    relay: Option<DnsRelay>,
+    /// 헬퍼에 resolver 파일을 만들어 두었다. pf 규칙(`installed`)과 따로 다룬다.
+    /// 헬퍼에 실제로 적용한 DNS 설정. 차단 상태에서 같은 프로필을 고쳐 재연결하면 이 값과 비교해 다시 적용한다.
+    resolvers_set: Option<DnsParams>,
+}
+
+impl<L> Drop for Actor<L> {
+    fn drop(&mut self) {
+        if let Some(prober) = self.prober.take() {
+            prober.abort();
+        }
+    }
 }
 
 impl<L: HelperLauncher> Actor<L> {
@@ -181,6 +236,8 @@ impl<L: HelperLauncher> Actor<L> {
                         State::Disconnected | State::Error { .. } | State::Blocked { .. }
                     ) {
                         self.set_table(&params.cidrs);
+                        self.names.clear();
+                        self.set_latency(Latency::Pending);
                         self.params = Some(params);
                         self.handle(Event::ConnectRequested).await;
                     } else {
@@ -190,6 +247,7 @@ impl<L: HelperLauncher> Actor<L> {
                 }
                 Msg::Disconnect(ack) => {
                     self.handle(Event::DisconnectRequested).await;
+                    self.names.clear();
                     let _ = ack.send(());
                 }
                 Msg::SetEnabled(set, ack) => {
@@ -229,9 +287,69 @@ impl<L: HelperLauncher> Actor<L> {
         self.enabled = set;
     }
 
+    fn set_latency(&self, value: Latency) {
+        *self.latency.lock().expect("지연 잠금이 오염되었습니다") = value;
+    }
+
     fn set_state(&mut self, state: State) {
+        let entered_connected = state == State::Connected && self.state != State::Connected;
+        let left_connected = state != State::Connected && self.state == State::Connected;
         self.state = state.clone();
         self.state_tx.send_replace(state);
+        if entered_connected {
+            self.start_prober();
+        } else if left_connected {
+            self.stop_prober();
+        }
+    }
+
+    /// 서버가 측정용 연결을 거부한 연결(`Unavailable`)은 재연결해도 다시 재지 않는다.
+    fn start_prober(&mut self) {
+        let Some(params) = &self.params else {
+            return;
+        };
+        if self.latency() == Latency::Unavailable {
+            return;
+        }
+        let explicit = params.ssh.port;
+        let query = ssh_args::config_args(params.ssh.config_file.as_deref()).map(|mut args| {
+            args.extend(["--".to_string(), params.ssh.host.clone()]);
+            args
+        });
+        let ssh_path = self.cfg.ssh_path.clone();
+        let socks_port = self.cfg.socks_port;
+        let shared = self.latency.clone();
+        let log = self.log.clone();
+        self.prober = Some(tokio::spawn(async move {
+            // 포트를 프로필에 적지 않았으면 ~/.ssh/config의 Port를 따른다. 서버 sshd가 듣는 포트여야 측정이 거부되지 않는다.
+            let port = if explicit != 0 {
+                explicit
+            } else {
+                match query {
+                    Ok(args) => ssh::query_config(&ssh_path, &args)
+                        .await
+                        .ok()
+                        .and_then(|dump| dump.port)
+                        .unwrap_or(DEFAULT_SSH_PORT),
+                    Err(_) => DEFAULT_SSH_PORT,
+                }
+            };
+            let target = SocketAddrV4::new(Ipv4Addr::LOCALHOST, port);
+            latency::run(socks_port, target, PROBE_INTERVAL, PROBE_TIMEOUT, shared, log).await;
+        }));
+    }
+
+    fn stop_prober(&mut self) {
+        if let Some(prober) = self.prober.take() {
+            prober.abort();
+        }
+        if self.latency() != Latency::Unavailable {
+            self.set_latency(Latency::Pending);
+        }
+    }
+
+    fn latency(&self) -> Latency {
+        *self.latency.lock().expect("지연 잠금이 오염되었습니다")
     }
 
     async fn handle(&mut self, first: Event) {
@@ -246,8 +364,15 @@ impl<L: HelperLauncher> Actor<L> {
                     queue.push_back(event);
                 }
             }
-            if connected && let Some(event) = self.apply_rules().await {
-                queue.push_back(event);
+            if connected {
+                // DNS 설정이 실패하면 Error가 되므로 규칙은 걸지 않는다.
+                let event = match self.apply_resolvers().await {
+                    None if self.state == State::Connected => self.apply_rules().await,
+                    other => other,
+                };
+                if let Some(event) = event {
+                    queue.push_back(event);
+                }
             }
         }
     }
@@ -261,6 +386,7 @@ impl<L: HelperLauncher> Actor<L> {
             }
             Action::FlushRules => {
                 self.flush().await;
+                self.clear_resolvers().await;
                 None
             }
             Action::ScheduleRetry { delay_secs } => {
@@ -297,7 +423,81 @@ impl<L: HelperLauncher> Actor<L> {
     fn drop_helper(&mut self) {
         self.helper = None;
         self.proxy = None;
+        self.relay = None;
         self.installed = false;
+        self.resolvers_set = None;
+    }
+
+    /// 릴레이를 멈추고 헬퍼의 resolver 파일을 지운다. 규칙 토글과 무관하게 연결을 끝낼 때만 부른다.
+    async fn clear_resolvers(&mut self) {
+        let was_set = self.resolvers_set.take().is_some();
+        if was_set
+            && let Some(helper) = self.helper.clone()
+            && let Err(e) = helper.clear_resolvers().await
+        {
+            self.log(Level::Error, &format!("resolver 파일을 지우지 못했습니다: {e}"));
+            if !matches!(e, HelperError::Rejected { .. }) {
+                self.drop_helper();
+            }
+        }
+        self.relay = None;
+    }
+
+    /// DNS 설정이 있으면 릴레이를 띄우고 헬퍼에 resolver 파일을 만들게 한다. 이미 만들었으면 그대로 둔다.
+    async fn apply_resolvers(&mut self) -> Option<Event> {
+        let Some(dns) = self.params.as_ref().and_then(|p| p.dns.clone()) else {
+            // DNS를 지운 프로필로 다시 연결하면 남은 resolver를 정리한다.
+            if self.resolvers_set.is_some() {
+                self.clear_resolvers().await;
+            }
+            return None;
+        };
+        if self.resolvers_set.as_ref() == Some(&dns) {
+            return None;
+        }
+        if let Err(e) = self.ensure_helper().await {
+            self.fail_helper_prepare(&e).await;
+            return None;
+        }
+        let helper = self.helper.clone()?;
+        let relay = match DnsRelay::start(self.cfg.socks_port, dns.server, self.names.clone(), self.log.clone()).await {
+            Ok(relay) => relay,
+            Err(e) => {
+                self.log(Level::Error, &format!("DNS 릴레이를 시작하지 못했습니다: {e}"));
+                self.stop_ssh().await;
+                self.set_state(State::Error {
+                    message: L10n::new(
+                        format!("DNS 릴레이를 시작하지 못했습니다: {e}"),
+                        format!("Could not start the DNS relay: {e}"),
+                    ),
+                });
+                return None;
+            }
+        };
+        match helper.set_resolvers(&dns.domains, relay.port()).await {
+            Ok(()) => {
+                // 헬퍼가 파일을 새 포트로 바꾼 뒤에 이전 릴레이를 내린다. 그 사이 질의가 평소 DNS로 새지 않는다.
+                self.relay = Some(relay);
+                self.resolvers_set = Some(dns);
+                None
+            }
+            Err(HelperError::Rejected { code, message }) => {
+                self.log(Level::Error, &format!("헬퍼가 DNS 설정을 거부했습니다({code:?}): {message}"));
+                self.stop_ssh().await;
+                self.set_state(State::Error {
+                    message: L10n::caused_by(
+                        L10n::new("DNS를 설정하지 못했습니다", "Could not set up DNS"),
+                        &message,
+                    ),
+                });
+                None
+            }
+            Err(e) => {
+                self.log(Level::Error, &format!("DNS 설정을 보내지 못했습니다: {e}"));
+                self.drop_helper();
+                Some(Event::HelperLost)
+            }
+        }
     }
 
     async fn start_ssh(&mut self) -> Option<Event> {
@@ -306,7 +506,7 @@ impl<L: HelperLauncher> Actor<L> {
             return Some(Event::SshExited);
         };
         self.exclude = self.resolve_exclude(&params).await;
-        if !self.enabled.nets.is_empty()
+        if (!self.enabled.nets.is_empty() || params.dns.is_some())
             && let Err(e) = self.ensure_helper().await
         {
             self.fail_helper_prepare(&e).await;
@@ -403,6 +603,7 @@ impl<L: HelperLauncher> Actor<L> {
             Err(HelperError::Rejected { code, message }) => {
                 self.log(Level::Error, &format!("헬퍼가 규칙을 거부했습니다({code:?}): {message}"));
                 self.stop_ssh().await;
+                self.clear_resolvers().await;
                 self.set_state(State::Error {
                     message: L10n::caused_by(
                         L10n::new("규칙을 적용하지 못했습니다", "Could not apply the rules"),
@@ -440,18 +641,35 @@ impl<L: HelperLauncher> Actor<L> {
         }
     }
 
-    /// 첫 홉이 가리키는 마지막 호스트의 IPv4 주소들. 구하지 못하면 경고를 남기고 비워 둔다.
-    async fn resolve_exclude(&self, params: &ConnectParams) -> Vec<Ipv4Addr> {
+    /// 사용자가 뺀 대역과 첫 홉이 가리키는 마지막 호스트의 IPv4 주소(/32).
+    /// 첫 홉 주소를 구하지 못하면 경고를 남기고 사용자 대역만 쓴다.
+    async fn resolve_exclude(&self, params: &ConnectParams) -> Vec<Ipv4Net> {
+        let mut out: Vec<Ipv4Net> = Vec::new();
+        for text in &params.exclude {
+            match cidr::parse(text) {
+                Ok(net) if !out.contains(&net) => out.push(net),
+                Ok(_) => {}
+                Err(e) => self.log(Level::Warn, &format!("제외 대역을 건너뜁니다: {e}")),
+            }
+        }
         match self.first_hop_addrs(params).await {
-            Ok(addrs) => addrs,
+            Ok(addrs) => {
+                for addr in addrs {
+                    let net = Ipv4Net::from(addr);
+                    if !out.contains(&net) {
+                        out.push(net);
+                    }
+                }
+            }
             Err(reason) => {
                 self.log(
                     Level::Warn,
                     &format!("첫 홉 주소를 구하지 못해 exclude 없이 진행합니다: {reason}"),
                 );
-                Vec::new()
             }
         }
+        out.truncate(MAX_EXCLUDE);
+        out
     }
 
     async fn first_hop_addrs(&self, params: &ConnectParams) -> Result<Vec<Ipv4Addr>, String> {

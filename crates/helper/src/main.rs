@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use ssh_jumper_core::launch::helper_socket_path;
 use ssh_jumper_helper::pf::PfctlBackend;
+use ssh_jumper_helper::resolver::ResolverDir;
 use ssh_jumper_helper::{PfBackend, Session, run};
 
 const ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -87,7 +88,11 @@ fn real_main() -> Result<(), String> {
     backend.flush().map_err(|e| e.ko)?;
     let path = helper_socket_path(uid);
     let listener = bind_socket(&path, uid)?;
-    let mut session = Session::new(backend);
+    let mut session = Session::new(backend, ResolverDir::system());
+    // 이전 실행이 크래시로 남긴 파일은 DNS를 막으므로 치우되, 실패해도 헬퍼는 계속 쓸 수 있다.
+    if let Err(e) = session.remove_stale_resolvers() {
+        eprintln!("ssh-jumper-helper: 남은 resolver 파일을 지우지 못했습니다: {}", e.ko);
+    }
     let result = run(&listener, uid, &mut session, &STOP, ACCEPT_TIMEOUT);
     let removed = std::fs::remove_file(&path);
     result.map_err(|e| e.to_string())?;

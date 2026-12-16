@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use ssh_jumper_core::accounting::BucketSnapshot;
 use ssh_jumper_core::i18n::{L10n, Localize};
+use ssh_jumper_core::latency::Latency;
 use ssh_jumper_core::launch;
 use ssh_jumper_core::logbuf::Level;
 use ssh_jumper_core::state::State;
@@ -30,6 +31,7 @@ pub trait Engine: Send + Sync + 'static {
     fn disconnect(&self) -> BoxFuture<'_, ()>;
     fn set_enabled(&self, cidrs: Vec<String>) -> BoxFuture<'_, Result<(), L10n>>;
     fn state(&self) -> State;
+    fn latency(&self) -> Latency;
     fn snapshot(&self) -> Vec<BucketSnapshot>;
     fn reset_traffic(&self);
 }
@@ -131,6 +133,10 @@ impl Engine for SessionEngine {
 
     fn state(&self) -> State {
         self.current().map_or(State::Disconnected, |s| s.state())
+    }
+
+    fn latency(&self) -> Latency {
+        self.current().map_or(Latency::Pending, |s| s.latency())
     }
 
     fn snapshot(&self) -> Vec<BucketSnapshot> {

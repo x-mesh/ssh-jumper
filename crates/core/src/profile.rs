@@ -4,9 +4,12 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 use crate::cidr::{self, CidrError};
+use crate::dns::{self, DnsError, MAX_DOMAINS};
 use crate::i18n::{L10n, Localize};
 
 pub const STORE_VERSION: u32 = 1;
+/// 첫 홉 주소와 합쳐 IPC 한도(64)를 넘지 않게 한다.
+pub const MAX_EXCLUDE: usize = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum ProfileError {
@@ -22,6 +25,16 @@ pub enum ProfileError {
     Cidr(#[from] CidrError),
     #[error("JSON 형식이 올바르지 않습니다: {0}")]
     Json(String),
+    #[error("제외 대역이 올바르지 않습니다: {0}")]
+    Exclude(CidrError),
+    #[error("제외 대역은 프로필당 {MAX_EXCLUDE}개까지입니다: {0}개")]
+    TooManyExcludes(usize),
+    #[error("DNS 설정이 올바르지 않습니다: {0}")]
+    Dns(#[from] DnsError),
+    #[error("DNS 도메인은 프로필당 {MAX_DOMAINS}개까지입니다: {0}개")]
+    TooManyDomains(usize),
+    #[error("DNS 도메인이 중복되었습니다: {0}")]
+    DuplicateDomain(String),
 }
 
 impl Localize for ProfileError {
@@ -50,6 +63,26 @@ impl Localize for ProfileError {
             ProfileError::Json(e) => L10n::new(
                 format!("JSON 형식이 올바르지 않습니다: {e}"),
                 format!("Invalid JSON format: {e}"),
+            ),
+            ProfileError::Exclude(e) => L10n::caused_by(
+                L10n::new("제외 대역이 올바르지 않습니다", "Invalid excluded range"),
+                &e.localize(),
+            ),
+            ProfileError::TooManyExcludes(n) => L10n::new(
+                format!("제외 대역은 프로필당 {MAX_EXCLUDE}개까지입니다: {n}개"),
+                format!("A profile can have at most {MAX_EXCLUDE} excluded ranges: got {n}"),
+            ),
+            ProfileError::Dns(e) => L10n::caused_by(
+                L10n::new("DNS 설정이 올바르지 않습니다", "Invalid DNS settings"),
+                &e.localize(),
+            ),
+            ProfileError::TooManyDomains(n) => L10n::new(
+                format!("DNS 도메인은 프로필당 {MAX_DOMAINS}개까지입니다: {n}개"),
+                format!("A profile can have at most {MAX_DOMAINS} DNS domains: got {n}"),
+            ),
+            ProfileError::DuplicateDomain(d) => L10n::new(
+                format!("DNS 도메인이 중복되었습니다: {d}"),
+                format!("Duplicate DNS domain: {d}"),
             ),
         }
     }
@@ -91,6 +124,14 @@ pub struct Forward {
     pub dest_port: Option<u16>,
 }
 
+/// 도메인별 DNS. `domains`의 이름은 터널 너머의 `server`에 묻는다.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DnsConfig {
+    /// IPv4 또는 IPv4:포트(기본 53).
+    pub server: String,
+    pub domains: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Profile {
     pub id: String,
@@ -100,6 +141,11 @@ pub struct Profile {
     pub cidrs: Vec<CidrEntry>,
     #[serde(default)]
     pub forwards: Vec<Forward>,
+    /// 켜진 대역 안에서 터널로 보내지 않을 대역.
+    #[serde(default)]
+    pub exclude: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns: Option<DnsConfig>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -131,6 +177,23 @@ impl Forward {
     }
 }
 
+impl DnsConfig {
+    pub fn validate(&self) -> Result<(), ProfileError> {
+        dns::parse_server(&self.server)?;
+        if self.domains.len() > MAX_DOMAINS {
+            return Err(ProfileError::TooManyDomains(self.domains.len()));
+        }
+        let mut seen = HashSet::new();
+        for text in &self.domains {
+            let name = dns::validate_domain(text)?;
+            if !seen.insert(name.clone()) {
+                return Err(ProfileError::DuplicateDomain(name));
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Profile {
     pub fn validate(&self) -> Result<(), ProfileError> {
         if self.ssh.port == 0 {
@@ -141,6 +204,15 @@ impl Profile {
         }
         let cidrs: Vec<&str> = self.cidrs.iter().map(|c| c.cidr.as_str()).collect();
         cidr::validate_set(&cidrs)?;
+        if self.exclude.len() > MAX_EXCLUDE {
+            return Err(ProfileError::TooManyExcludes(self.exclude.len()));
+        }
+        for text in &self.exclude {
+            cidr::parse(text).map_err(ProfileError::Exclude)?;
+        }
+        if let Some(dns) = &self.dns {
+            dns.validate()?;
+        }
         Ok(())
     }
 }

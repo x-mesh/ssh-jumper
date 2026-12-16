@@ -193,3 +193,38 @@ pub async fn query_config(ssh_path: &Path, args: &[String]) -> Result<SshDump, L
     }
     Ok(ssh_args::parse_dump(&String::from_utf8_lossy(&output.stdout)))
 }
+
+/// 원격 명령 하나를 실행하고 표준 출력을 돌려준다. 실패하면 ssh가 남긴 마지막 오류 줄을 붙인다.
+pub async fn run_remote(ssh_path: &Path, args: &[String], timeout: Duration) -> Result<String, L10n> {
+    let child = Command::new(ssh_path)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .output();
+    let output = match tokio::time::timeout(timeout, child).await {
+        Ok(result) => result.map_err(|e| {
+            L10n::new(
+                format!("{} 실행 실패: {e}", ssh_path.display()),
+                format!("Could not run {}: {e}", ssh_path.display()),
+            )
+        })?,
+        Err(_) => {
+            return Err(L10n::new(
+                format!("{}초 안에 응답이 없습니다", timeout.as_secs()),
+                format!("No response within {} seconds", timeout.as_secs()),
+            ));
+        }
+    };
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    if output.status.success() || !stdout.trim().is_empty() {
+        return Ok(stdout);
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let detail = stderr.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
+    Err(L10n::new(
+        format!("ssh가 실패했습니다({}): {detail}", output.status),
+        format!("ssh failed ({}): {detail}", output.status),
+    ))
+}

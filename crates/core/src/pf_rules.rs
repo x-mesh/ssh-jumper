@@ -1,12 +1,12 @@
 use std::fmt::Write;
-use std::net::Ipv4Addr;
 
 use ipnet::Ipv4Net;
 
 pub const ANCHOR: &str = "com.apple/ssh-jumper";
 
 /// `cidrs`가 비어 있으면 빈 문자열을 돌려준다. 입력이 타입으로 제한되어 규칙 문자열을 주입할 수 없다.
-pub fn render(cidrs: &[Ipv4Net], listen_port: u16, exclude: &[Ipv4Addr]) -> String {
+/// `exclude`(ssh 첫 홉 주소와 사용자가 뺀 대역)는 route-to보다 먼저 통과시켜 터널로 가지 않게 한다.
+pub fn render(cidrs: &[Ipv4Net], listen_port: u16, exclude: &[Ipv4Net]) -> String {
     if cidrs.is_empty() {
         return String::new();
     }
@@ -19,8 +19,8 @@ pub fn render(cidrs: &[Ipv4Net], listen_port: u16, exclude: &[Ipv4Addr]) -> Stri
         .expect("String 쓰기는 실패하지 않는다");
     }
     out.push_str("pass out quick inet proto tcp to 127.0.0.0/8\n");
-    for ip in exclude {
-        writeln!(out, "pass out quick inet proto tcp to {ip}")
+    for net in exclude {
+        writeln!(out, "pass out quick inet proto tcp to {net}")
             .expect("String 쓰기는 실패하지 않는다");
     }
     for cidr in cidrs {

@@ -1,4 +1,5 @@
 use crate::i18n::{L10n, Lang};
+use crate::latency::Latency;
 use crate::profile::Profile;
 use crate::state::State;
 
@@ -77,6 +78,18 @@ pub fn build(
     active_profile: Option<&str>,
     lang: Lang,
 ) -> Vec<MenuItem> {
+    build_with_latency(status, Latency::Pending, profiles, active_profile, lang)
+}
+
+/// 연결된 상태에서는 스위치 아래 줄에 왕복 시간을 덧붙인다. 이 값은 스위치 줄에만 들어가므로
+/// 값이 바뀌어도 메뉴를 다시 만들지 않고 줄만 고쳐 쓴다(`tray::refresh`).
+pub fn build_with_latency(
+    status: &State,
+    latency: Latency,
+    profiles: &[Profile],
+    active_profile: Option<&str>,
+    lang: Lang,
+) -> Vec<MenuItem> {
     let active = active_profile.and_then(|id| profiles.iter().find(|p| p.id == id));
     let busy = !matches!(status, State::Disconnected | State::Error { .. });
 
@@ -90,6 +103,11 @@ pub fn build(
         busy || active.is_some(),
     );
     switch.detail = status_word(status, lang);
+    if *status == State::Connected
+        && let Some(label) = latency.label(lang)
+    {
+        switch.detail = format!("{} · {label}", switch.detail);
+    }
     let mut items = vec![switch];
     if let State::Error { message } | State::Blocked { message } = status {
         items.push(item(ID_STATUS, message.get(lang), ItemKind::Info, false, false));

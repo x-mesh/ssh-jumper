@@ -1,7 +1,8 @@
-//! root로 도는 헬퍼의 요청 처리. 받는 요청은 `ssh_jumper_core::ipc`가 정의한 세 가지뿐이고,
-//! pf 규칙 문구는 요청에서 받은 문자열이 아니라 검증된 값으로 `pf_rules::render`가 만든다.
+//! root로 도는 헬퍼의 요청 처리. 받는 요청은 `ssh_jumper_core::ipc`가 정의한 것뿐이고,
+//! pf 규칙 문구와 resolver 파일 내용은 요청에서 받은 문자열이 아니라 검증된 값으로 만든다.
 
 pub mod pf;
+pub mod resolver;
 
 use std::io::{self, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -12,6 +13,8 @@ use ssh_jumper_core::i18n::L10n;
 use ssh_jumper_core::ipc::{self, ErrorCode, MAX_LINE_BYTES, Request, Response};
 use ssh_jumper_core::natlook::{self, PfiocNatlook};
 use ssh_jumper_core::pf_rules;
+
+use crate::resolver::{ResolverDir, ResolverError};
 
 const POLL_INTERVAL: Duration = Duration::from_millis(100);
 
@@ -28,13 +31,15 @@ pub trait PfBackend {
 
 pub struct Session<B: PfBackend> {
     backend: B,
+    resolvers: ResolverDir,
     token: Option<u64>,
 }
 
 impl<B: PfBackend> Session<B> {
-    pub fn new(backend: B) -> Self {
+    pub fn new(backend: B, resolvers: ResolverDir) -> Self {
         Self {
             backend,
+            resolvers,
             token: None,
         }
     }
@@ -69,6 +74,10 @@ impl<B: PfBackend> Session<B> {
                 self.apply(&rules)
             }
             Request::Flush => self.flush_response(),
+            Request::SetResolvers { domains, port } => {
+                resolver_response(self.resolvers.set(&domains, port))
+            }
+            Request::ClearResolvers => resolver_response(self.resolvers.clear()),
             Request::Natlook { peer, local } => {
                 match self.backend.natlook(&natlook::query(peer, local)) {
                     Ok(result) => Response::dst(natlook::original_dst(&result)),
@@ -112,14 +121,28 @@ impl<B: PfBackend> Session<B> {
         Response::ok()
     }
 
-    /// anchor를 비우고 토큰을 반납한다. 한쪽이 실패해도 다른 쪽은 시도하고, 첫 오류를 돌려준다.
+    /// 시작할 때 이전 실행이 남긴 resolver 파일을 지운다.
+    pub fn remove_stale_resolvers(&mut self) -> Result<(), L10n> {
+        self.resolvers.remove_stale().map_err(|e| e.message)
+    }
+
+    /// anchor를 비우고 토큰을 반납하고 resolver 파일을 지운다.
+    /// 하나가 실패해도 나머지는 시도하고, 첫 오류를 돌려준다.
     pub fn shutdown(&mut self) -> Result<(), L10n> {
         let flushed = self.backend.flush();
         let released = match self.token.take() {
             Some(token) => self.backend.release(token),
             None => Ok(()),
         };
-        flushed.and(released)
+        let cleared = self.resolvers.clear().map_err(|e| e.message);
+        flushed.and(released).and(cleared)
+    }
+}
+
+fn resolver_response(result: Result<(), ResolverError>) -> Response {
+    match result {
+        Ok(()) => Response::ok(),
+        Err(e) => Response::error(e.code, e.message),
     }
 }
 

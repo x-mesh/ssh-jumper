@@ -1,4 +1,4 @@
-import type { ConnectionState, LogLevel } from "./api";
+import type { ConnectionState, LogLevel, Status } from "./api";
 import { t } from "./i18n";
 
 export function esc(text: string): string {
@@ -32,6 +32,14 @@ export function formatTime(tsMs: number): string {
 }
 
 export const stateLabel = (state: ConnectionState): string => t(`state.${state}`);
+
+/** 연결된 동안 보일 지연 문구. 보일 것이 없으면 null */
+export function latencyLabel(status: Status): string | null {
+  if (status.state !== "connected") return null;
+  if (status.latency_state === "ok" && status.latency_ms !== null) return `${status.latency_ms}ms`;
+  if (status.latency_state === "timeout") return t("latency.timeout");
+  return null;
+}
 
 export const STATE_TAG: Record<ConnectionState, string> = {
   disconnected: "jk-tag-mute",
@@ -109,5 +117,27 @@ export function checkCidrs(inputs: string[]): CidrCheck {
 export function portError(value: number | null, required = true): string | null {
   if (value === null || Number.isNaN(value)) return required ? t("port.required") : null;
   if (!Number.isInteger(value) || value < 1 || value > 65535) return t("port.range");
+  return null;
+}
+
+export const MAX_DNS_DOMAINS = 16;
+
+/** 백엔드(dns::validate_domain)와 같은 규칙. 통과하면 null, 아니면 오류 문구. */
+export function dnsDomainError(input: string): string | null {
+  const name = input.trim().toLowerCase();
+  if (name === "" || name.length > 253) return t("dns.domainFormat");
+  const labels = name.split(".");
+  if (!labels.every((l) => /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(l))) return t("dns.domainFormat");
+  if (name === "local" || name.endsWith(".local")) return t("dns.domainLocal");
+  return null;
+}
+
+/** IPv4 또는 IPv4:포트. 백엔드(dns::parse_server)와 같은 규칙. */
+export function dnsServerError(input: string): string | null {
+  const m = /^([0-9.]+)(?::(\d{1,5}))?$/.exec(input.trim());
+  const octets = m?.[1].split(".") ?? [];
+  const ok = octets.length === 4 && octets.every((o) => /^(0|[1-9]\d{0,2})$/.test(o) && Number(o) <= 255);
+  if (!m || !ok) return t("dns.serverFormat");
+  if (m[2] !== undefined && (Number(m[2]) < 1 || Number(m[2]) > 65535)) return t("dns.serverFormat");
   return null;
 }

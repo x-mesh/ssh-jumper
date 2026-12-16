@@ -48,7 +48,10 @@ export function mountTraffic(root: HTMLElement, getTraffic: () => Traffic[], ref
           .map((row) => {
             const cidrRow = `<tr><th scope="row" class="sj-th-row">${esc(row.cidr)}</th>${nums(row)}</tr>`;
             const hostRows = row.hosts
-              .map((h) => `<tr><td class="sj-indent">${esc(h.ip)}</td>${nums(h)}</tr>`)
+              .map((h) => {
+                const name = h.name ? ` <span class="sj-host-name" title="${esc(h.name)}">· ${esc(h.name)}</span>` : "";
+                return `<tr><td class="sj-indent">${esc(h.ip)}${name}</td>${nums(h)}</tr>`;
+              })
               .join("");
             const untracked = row.untracked
               ? `<tr><td colspan="5" class="sj-indent jk-hint">${esc(t("traffic.untracked", { n: row.untracked }))}</td></tr>`

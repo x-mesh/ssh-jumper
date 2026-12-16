@@ -39,6 +39,8 @@ fn profile(id: &str) -> Profile {
                 dest_port: None,
             },
         ],
+        exclude: vec![],
+        dns: None,
     }
 }
 
@@ -143,4 +145,58 @@ fn from_json_reports_malformed_input() {
         ProfileStore::from_json("{"),
         Err(ProfileError::Json(_))
     ));
+}
+
+#[test]
+fn exclude_is_validated() {
+    let mut p = profile("a");
+    p.exclude = vec!["10.0.5.0/24".into()];
+    assert!(p.validate().is_ok());
+    p.exclude = vec!["10.0.5.0/99".into()];
+    assert!(matches!(p.validate(), Err(ProfileError::Exclude(_))));
+    p.exclude = (0..=MAX_EXCLUDE).map(|i| format!("10.{i}.0.0/16")).collect();
+    assert!(matches!(p.validate(), Err(ProfileError::TooManyExcludes(n)) if n == MAX_EXCLUDE + 1));
+}
+
+#[test]
+fn old_profiles_without_exclude_still_load() {
+    let json = r#"{"version":1,"profiles":[{"id":"a","name":"n","ssh":{"host":"h","user":"u","port":22,"identity_file":null}}]}"#;
+    let store = ProfileStore::from_json(json).unwrap();
+    assert!(store.profiles[0].exclude.is_empty());
+}
+
+#[test]
+fn old_profiles_without_dns_still_load() {
+    let json = r#"{"version":1,"profiles":[{"id":"a","name":"n","ssh":{"host":"h","user":"u","port":22,"identity_file":null}}]}"#;
+    let store = ProfileStore::from_json(json).unwrap();
+    assert_eq!(store.profiles[0].dns, None);
+    assert!(!serde_json::to_string(&store).unwrap().contains("dns"));
+}
+
+fn dns(server: &str, domains: &[&str]) -> Option<DnsConfig> {
+    Some(DnsConfig {
+        server: server.into(),
+        domains: domains.iter().map(|d| d.to_string()).collect(),
+    })
+}
+
+#[test]
+fn dns_is_validated() {
+    let mut p = profile("a");
+    p.dns = dns("10.0.0.2:5353", &["corp.example.com", "internal"]);
+    assert!(p.validate().is_ok());
+    let json = serde_json::to_string(&store(vec![p.clone()])).unwrap();
+    assert_eq!(ProfileStore::from_json(&json).unwrap().profiles[0], p);
+
+    p.dns = dns("dns.example.com", &["a.com"]);
+    assert!(matches!(p.validate(), Err(ProfileError::Dns(_))));
+    p.dns = dns("", &["a.com"]);
+    assert!(matches!(p.validate(), Err(ProfileError::Dns(_))));
+    p.dns = dns("10.0.0.2", &["a/b"]);
+    assert!(matches!(p.validate(), Err(ProfileError::Dns(_))));
+    p.dns = dns("10.0.0.2", &["a.com", "A.COM"]);
+    assert!(matches!(p.validate(), Err(ProfileError::DuplicateDomain(d)) if d == "a.com"));
+    let many: Vec<String> = (0..=ssh_jumper_core::dns::MAX_DOMAINS).map(|i| format!("d{i}.com")).collect();
+    p.dns = Some(DnsConfig { server: "10.0.0.2".into(), domains: many });
+    assert!(matches!(p.validate(), Err(ProfileError::TooManyDomains(17))));
 }

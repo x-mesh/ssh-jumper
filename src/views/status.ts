@@ -1,9 +1,17 @@
 import { connect, disconnect, errorText, listProfiles, type Profile, type Status } from "../api";
-import { esc, icon, stateLabel, STATE_TAG } from "../format";
+import { esc, icon, latencyLabel, stateLabel, STATE_TAG } from "../format";
 import { t } from "../i18n";
 
 export interface View {
   update(): void;
+}
+
+function latencyRow(status: Status): string {
+  if (status.state !== "connected") return "";
+  const label = latencyLabel(status);
+  const text =
+    label ?? (status.latency_state === "unavailable" ? t("status.latencyUnavailable") : t("status.latencyPending"));
+  return `<div><dt>${t("status.rowLatency")}</dt><dd>${esc(text)}</dd></div>`;
 }
 
 export function mountStatus(root: HTMLElement, getStatus: () => Status | null): View {
@@ -86,6 +94,7 @@ export function mountStatus(root: HTMLElement, getStatus: () => Status | null): 
     rows.innerHTML = `
       <div><dt>${t("status.rowState")}</dt><dd><span class="jk-tag ${STATE_TAG[status.state]}">${stateLabel(status.state)}</span></dd></div>
       <div><dt>${t("status.rowProfile")}</dt><dd>${esc(name)}</dd></div>
+      ${latencyRow(status)}
       <div><dt>${t("status.rowRetry")}</dt><dd>${status.state === "reconnecting" ? `${status.reconnect_attempt}/${status.reconnect_max}` : t("common.none")}</dd></div>`;
     const messages = [status.state === "error" || status.message ? status.message : null, actionError || null].filter(
       (m): m is string => !!m,

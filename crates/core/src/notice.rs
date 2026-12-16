@@ -68,3 +68,31 @@ pub fn on_transition(prev: &State, next: &State, profile: &str, lang: Lang) -> O
         _ => None,
     }
 }
+
+/// 자동 연결이 연결을 시작했을 때 보낼 알림.
+pub fn auto_connect(profile: &str, lang: Lang) -> Notice {
+    Notice {
+        title: L10n::new(format!("자동 연결: {profile}"), format!("Auto-connect: {profile}")).get(lang).to_string(),
+        body: L10n::new(
+            "신뢰하지 않는 네트워크라 연결합니다.",
+            "This network is not trusted, so the tunnel is starting.",
+        )
+        .get(lang)
+        .to_string(),
+    }
+}
+
+/// 신뢰 네트워크로 옮겨 자동 연결을 끊었을 때 보낼 알림.
+pub fn auto_disconnect(lang: Lang) -> Notice {
+    Notice {
+        title: L10n::new("신뢰 네트워크라 연결을 끊었습니다", "Disconnected on a trusted network")
+            .get(lang)
+            .to_string(),
+        body: L10n::new(
+            "자동 연결로 시작한 연결을 끊었습니다.",
+            "The connection that auto-connect started was closed.",
+        )
+        .get(lang)
+        .to_string(),
+    }
+}

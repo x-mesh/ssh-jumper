@@ -1,26 +1,43 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde::Serialize;
+use ssh_jumper_core::dns;
 use ssh_jumper_core::i18n::{L10n, Lang, LanguagePref, Localize};
+use ssh_jumper_core::latency::Latency;
 use ssh_jumper_core::login_item;
 use ssh_jumper_core::logbuf::{Level, LogEntry};
-use ssh_jumper_core::profile::{Profile, ProfileError, ProfileStore};
+use ssh_jumper_core::network::{self, AutoAction, CurrentNetwork, DecideInput, Starter};
+use ssh_jumper_core::profile::{Profile, ProfileError, ProfileStore, SshConfig};
+use ssh_jumper_core::routes::{self, RouteCandidate};
 use ssh_jumper_core::ssh_args::{self, HostDefaults};
-use ssh_jumper_core::settings::{AppSettings, SETTINGS_FILE};
+use ssh_jumper_core::settings::{AppSettings, AutoConnectMode, SETTINGS_FILE};
 use ssh_jumper_core::ssh_config;
 use ssh_jumper_core::state::State;
-use ssh_jumper_engine::session::ConnectParams;
+use ssh_jumper_engine::session::{ConnectParams, DnsParams};
 use tauri::async_runtime::Mutex as AsyncMutex;
 use thiserror::Error;
 
 use crate::logfile::AppLog;
 use crate::session::{Engine, SSH_PATH, SessionEngine};
 
+/// 경유 호스트를 여럿 거치는 접속도 끝날 만큼 넉넉하게 둔다.
+const REMOTE_TIMEOUT: Duration = Duration::from_secs(25);
+
 pub const PROFILES_FILE: &str = "profiles.json";
 pub const MAX_INCLUDE_DEPTH: usize = 8;
 const SOURCE: &str = "app";
+const AUTO_SOURCE: &str = "auto";
+
+/// `auto_connect_step`이 한 일. 알림을 보낼지는 호출한 쪽이 정한다.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AutoOutcome {
+    Nothing,
+    Connected { profile: String },
+    Disconnected,
+}
 
 #[derive(Debug, Error)]
 pub enum AppError {
@@ -41,6 +58,8 @@ pub enum AppError {
     Engine(L10n),
     #[error("ssh 설정을 읽지 못했습니다: {0}")]
     SshConfig(L10n),
+    #[error("서버의 경로 표를 읽지 못했습니다: {0}")]
+    RemoteRoutes(L10n),
     #[error("{path}를 읽을 수 없습니다. 파일을 고치거나 지운 뒤 다시 시도하세요: {message}")]
     CorruptSettings { path: PathBuf, message: L10n },
     #[error("설정이 올바르지 않습니다: {0}")]
@@ -80,6 +99,10 @@ impl Localize for AppError {
                 L10n::new("ssh 설정을 읽지 못했습니다", "Could not read the ssh configuration"),
                 e,
             ),
+            AppError::RemoteRoutes(e) => L10n::caused_by(
+                L10n::new("서버의 경로 표를 읽지 못했습니다", "Could not read the server's routing table"),
+                e,
+            ),
             AppError::CorruptSettings { path, message } => L10n::caused_by(
                 L10n::new(
                     format!("{}를 읽을 수 없습니다. 파일을 고치거나 지운 뒤 다시 시도하세요", path.display()),
@@ -117,6 +140,10 @@ pub struct Status {
     pub reconnect_attempt: u8,
     pub reconnect_max: u8,
     pub cidrs: Vec<CidrStatus>,
+    /// 연결된 동안 마지막으로 잰 터널 왕복 시간(ms). 재지 못했으면 `None`이다.
+    pub latency_ms: Option<u32>,
+    /// `pending`, `ok`, `timeout`, `unavailable` 중 하나다. 연결되지 않았으면 `pending`이다.
+    pub latency_state: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -133,6 +160,8 @@ pub struct Traffic {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct HostTraffic {
     pub ip: String,
+    /// DNS 릴레이를 거쳐 알게 된 이름. 모르면 `None`이다.
+    pub name: Option<String>,
     pub bytes_out: u64,
     pub bytes_in: u64,
     pub active: u64,
@@ -167,6 +196,8 @@ pub struct AppCore {
     op_lock: AsyncMutex<()>,
     /// 마지막으로 연결을 요청한 프로필. 끊은 뒤에도 트레이와 상태 표시를 위해 남긴다.
     active: Mutex<Option<String>>,
+    /// 지금(또는 마지막) 연결을 시작한 쪽. 자동 연결이 시작한 연결만 자동으로 끊는다.
+    started_by: Mutex<Option<Starter>>,
     /// macOS 언어. 앱 시작 때 한 번 정한다. 테스트에서는 한국어다.
     system_lang: Mutex<Lang>,
     /// 설정을 반영한 표시 언어. 트레이 루프가 자주 읽으므로 캐시하고, 설정을 저장하면 비운다.
@@ -193,6 +224,7 @@ impl AppCore {
             engine,
             op_lock: AsyncMutex::new(()),
             active: Mutex::new(None),
+            started_by: Mutex::new(None),
             system_lang: Mutex::new(Lang::Ko),
             lang_cache: Mutex::new(None),
         }
@@ -262,6 +294,20 @@ impl AppCore {
 
     pub fn save_settings(&self, settings: &AppSettings) -> Result<(), AppError> {
         settings.validate().map_err(AppError::InvalidSettings)?;
+        if let Some(id) = settings
+            .auto_connect
+            .profile_id
+            .as_deref()
+            .filter(|_| settings.auto_connect.mode != AutoConnectMode::Off)
+        {
+            self.profile(id).map_err(|e| match e {
+                AppError::NotFound(id) => AppError::InvalidSettings(L10n::new(
+                    format!("자동 연결 프로필을 찾을 수 없습니다: {id}"),
+                    format!("The auto-connect profile was not found: {id}"),
+                )),
+                other => other,
+            })?;
+        }
         let path = self.settings_path();
         let io_err = |source| AppError::Io {
             path: path.clone(),
@@ -349,7 +395,16 @@ impl AppCore {
         if store.profiles.len() == before {
             return Err(AppError::NotFound(id.to_string()));
         }
-        self.write_store(&store)
+        self.write_store(&store)?;
+        // 자동 연결 대상이 사라진 설정은 저장할 수 없으므로, 여기서 자동 연결을 끈다.
+        let mut settings = self.get_settings()?;
+        if settings.auto_connect.profile_id.as_deref() == Some(id) {
+            settings.auto_connect.mode = AutoConnectMode::Off;
+            settings.auto_connect.profile_id = None;
+            self.save_settings(&settings)?;
+            self.warn(&format!("자동 연결 프로필 {id}을 지워 자동 연결을 껐습니다"));
+        }
+        Ok(())
     }
 
     fn profile(&self, id: &str) -> Result<Profile, AppError> {
@@ -389,6 +444,14 @@ impl AppCore {
         self.engine.state()
     }
 
+    /// 연결 상태가 아니면 이전 값이 남아 있어도 `Pending`으로 본다.
+    pub fn latency(&self) -> Latency {
+        match self.engine.state() {
+            State::Connected => self.engine.latency(),
+            _ => Latency::Pending,
+        }
+    }
+
     fn connected_params(&self, profile: &Profile) -> Result<ConnectParams, AppError> {
         let mut ssh = profile.ssh.clone();
         ssh.config_file = self.config_path(ssh.config_file.as_deref());
@@ -396,12 +459,19 @@ impl AppCore {
             ssh,
             forwards: profile.forwards.clone(),
             cidrs: enabled_cidrs(profile),
+            exclude: profile.exclude.clone(),
+            dns: dns_params(profile)?,
             reconnect: self.get_settings()?.reconnect,
         })
     }
 
-    /// 한 번에 한 프로필만 연결한다. 이미 연결 중이면 먼저 끊는다.
+    /// 사용자가 직접 연결한다. 이 연결은 자동으로 끊지 않는다.
     pub async fn connect(&self, profile_id: &str) -> Result<(), AppError> {
+        self.connect_as(profile_id, Starter::Manual).await
+    }
+
+    /// 한 번에 한 프로필만 연결한다. 이미 연결 중이면 먼저 끊는다.
+    async fn connect_as(&self, profile_id: &str, starter: Starter) -> Result<(), AppError> {
         let _op = self.op_lock.lock().await;
         let profile = self.profile(profile_id)?;
         let params = self.connected_params(&profile)?;
@@ -412,6 +482,7 @@ impl AppCore {
             self.engine.disconnect().await;
         }
         *self.active.lock().expect("활성 프로필 잠금이 오염되었습니다") = Some(profile.id.clone());
+        *self.started_by.lock().expect("연결 시작자 잠금이 오염되었습니다") = Some(starter);
         self.engine
             .connect(params)
             .await
@@ -420,7 +491,71 @@ impl AppCore {
 
     pub async fn disconnect(&self) {
         let _op = self.op_lock.lock().await;
+        *self.started_by.lock().expect("연결 시작자 잠금이 오염되었습니다") = None;
         self.engine.disconnect().await;
+    }
+
+    pub fn started_by(&self) -> Option<Starter> {
+        *self.started_by.lock().expect("연결 시작자 잠금이 오염되었습니다")
+    }
+
+    /// 자동 연결을 한 번 점검한다. `current`는 지금 확인한 네트워크(기본 경로가 없으면 `None`)이고,
+    /// `previous`는 직전에 확인한 네트워크다. 확인한 네트워크로 `previous`를 갱신한 뒤에 동작하므로
+    /// 연결이 실패해도 같은 네트워크에서 다시 시도하지 않는다.
+    pub async fn auto_connect_step(
+        &self,
+        current: Option<&CurrentNetwork>,
+        previous: &mut Option<CurrentNetwork>,
+    ) -> Result<AutoOutcome, AppError> {
+        let auto = self.get_settings()?.auto_connect;
+        let action = network::decide(&DecideInput {
+            mode: auto.mode,
+            trusted: &auto.trusted,
+            current,
+            previous: previous.as_ref(),
+            state: &self.engine.state(),
+            started_by: self.started_by(),
+        });
+        let changed = current.is_some_and(|c| previous.as_ref().is_none_or(|p| !p.same_network(c)));
+        if let Some(current) = current {
+            *previous = Some(current.clone());
+            if changed && auto.mode != AutoConnectMode::Off {
+                let trust = if current.is_trusted(&auto.trusted) { "신뢰함" } else { "신뢰하지 않음" };
+                let decision = match action {
+                    AutoAction::Connect => "연결",
+                    AutoAction::Disconnect => "연결 끊기",
+                    AutoAction::None => "아무것도 하지 않음",
+                };
+                self.log.push(
+                    Level::Info,
+                    AUTO_SOURCE,
+                    &format!(
+                        "네트워크 확인: 게이트웨이 {} ({}), {trust} → {decision}",
+                        current.gateway_ip, current.gateway_mac
+                    ),
+                );
+            }
+        }
+        match action {
+            AutoAction::None => Ok(AutoOutcome::Nothing),
+            AutoAction::Connect => {
+                let id = auto.profile_id.ok_or_else(|| {
+                    AppError::InvalidSettings(L10n::new(
+                        "자동 연결 프로필이 정해져 있지 않습니다",
+                        "No auto-connect profile is set",
+                    ))
+                })?;
+                let name = self.profile(&id)?.name;
+                self.log.push(Level::Info, AUTO_SOURCE, &format!("자동 연결: {name}에 연결합니다"));
+                self.connect_as(&id, Starter::Auto).await?;
+                Ok(AutoOutcome::Connected { profile: name })
+            }
+            AutoAction::Disconnect => {
+                self.log.push(Level::Info, AUTO_SOURCE, "신뢰 네트워크라 자동 연결로 시작한 연결을 끊습니다");
+                self.disconnect().await;
+                Ok(AutoOutcome::Disconnected)
+            }
+        }
     }
 
     pub async fn set_cidr_enabled(
@@ -487,6 +622,7 @@ impl AppCore {
             None => Vec::new(),
         };
         let lang = self.lang();
+        let latency = self.latency();
         let (name, message, reconnect_attempt, reconnect_max) = match state {
             State::Disconnected => ("disconnected", None, 0, 0),
             State::Connecting => ("connecting", None, 0, 0),
@@ -502,6 +638,8 @@ impl AppCore {
             reconnect_attempt,
             reconnect_max,
             cidrs,
+            latency_ms: latency.ms(),
+            latency_state: latency.name().to_string(),
         })
     }
 
@@ -524,6 +662,7 @@ impl AppCore {
                     .into_iter()
                     .map(|h| HostTraffic {
                         ip: h.ip,
+                        name: h.name,
                         bytes_out: h.bytes_out,
                         bytes_in: h.bytes_in,
                         active: h.active,
@@ -537,6 +676,10 @@ impl AppCore {
 
     pub fn report_error(&self, message: &str) {
         self.log.push(Level::Error, SOURCE, message);
+    }
+
+    pub fn log_line(&self, level: Level, source: &str, message: &str) {
+        self.log.push(level, source, message);
     }
 
     pub fn get_logs(&self, since_seq: u64) -> Vec<LogEntry> {
@@ -593,6 +736,18 @@ impl AppCore {
         Ok(ssh_args::host_defaults(&dump, &baseline, |f| {
             self.expand_home(f).is_file()
         }))
+    }
+
+    /// SSH 서버에 접속해 라우팅 표를 읽고 대역 후보를 돌려준다. 저장 전 초안의 접속 정보로도 부를 수 있다.
+    pub async fn suggest_routes(&self, ssh: &SshConfig) -> Result<Vec<RouteCandidate>, AppError> {
+        let mut ssh = ssh.clone();
+        ssh.config_file = self.config_path(ssh.config_file.as_deref());
+        let args = ssh_args::remote_command_args(&ssh, routes::REMOTE_ROUTES_COMMAND)
+            .map_err(|e| AppError::RemoteRoutes(e.localize()))?;
+        let out = ssh_jumper_engine::ssh::run_remote(Path::new(SSH_PATH), &args, REMOTE_TIMEOUT)
+            .await
+            .map_err(AppError::RemoteRoutes)?;
+        Ok(routes::parse_routes(&out))
     }
 
     /// `~/.ssh`에서 같은 이름의 `.pub`이 있는 파일을 키 파일 후보로 돌려준다.
@@ -702,4 +857,20 @@ impl AppCore {
         matched.sort();
         matched
     }
+}
+
+/// 도메인이 없으면 DNS를 쓰지 않는다. 이름은 소문자로 맞춘다.
+fn dns_params(profile: &Profile) -> Result<Option<DnsParams>, ProfileError> {
+    let Some(config) = profile.dns.as_ref().filter(|c| !c.domains.is_empty()) else {
+        return Ok(None);
+    };
+    let domains = config
+        .domains
+        .iter()
+        .map(|d| dns::validate_domain(d))
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Some(DnsParams {
+        server: dns::parse_server(&config.server)?,
+        domains,
+    }))
 }

@@ -6,6 +6,7 @@ use std::rc::Rc;
 use ssh_jumper_core::i18n::L10n;
 use ssh_jumper_core::ipc::{ErrorCode, Response};
 use ssh_jumper_core::natlook::PfiocNatlook;
+use ssh_jumper_helper::resolver::ResolverDir;
 use ssh_jumper_helper::{PfBackend, Session, peer_allowed, peer_uid};
 
 #[derive(Default)]
@@ -43,13 +44,17 @@ impl PfBackend for Fake {
     }
 }
 
+fn temp_dir(name: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("sj-helper-{}-{name}", std::process::id()))
+}
+
 fn session(lo_skip: bool) -> (Session<Fake>, Rc<RefCell<Vec<String>>>) {
     let calls = Rc::new(RefCell::new(Vec::new()));
     let fake = Fake {
         calls: calls.clone(),
         lo_skip,
     };
-    (Session::new(fake), calls)
+    (Session::new(fake, ResolverDir::new(temp_dir("unused"))), calls)
 }
 
 const SET_RULES: &str = r#"{"op":"set_rules","cidrs":["10.0.0.0/8"],"listen_port":12300,"exclude":["192.0.2.1"]}"#;
@@ -62,7 +67,7 @@ fn set_rules_loads_rendered_rules_and_enables_once() {
     let expected = ssh_jumper_core::pf_rules::render(
         &["10.0.0.0/8".parse().unwrap()],
         12300,
-        &[Ipv4Addr::new(192, 0, 2, 1)],
+        &["192.0.2.1/32".parse().unwrap()],
     );
     let calls = calls.borrow();
     assert_eq!(
@@ -101,6 +106,8 @@ fn invalid_requests_never_reach_backend() {
         br#"{"op":"set_rules","cidrs":["10.0.0.0/8; rm -rf /"],"listen_port":12300,"exclude":[]}"#,
         br#"{"op":"set_rules","cidrs":["10.0.0.0/8"],"listen_port":80,"exclude":[]}"#,
         br#"{"op":"flush","extra":1}"#,
+        br#"{"op":"set_resolvers","domains":["../etc/passwd"],"port":12300}"#,
+        br#"{"op":"set_resolvers","domains":["a.com"],"port":80}"#,
         &[0xff, 0xfe, b'\n'],
     ] {
         let r = s.handle_line(line);

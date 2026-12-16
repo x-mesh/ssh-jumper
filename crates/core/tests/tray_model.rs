@@ -23,6 +23,8 @@ fn profile(id: &str, cidrs: &[(&str, bool)]) -> Profile {
             })
             .collect(),
         forwards: vec![],
+        exclude: vec![],
+        dns: None,
     }
 }
 
@@ -188,4 +190,26 @@ fn english_info_lines_use_the_english_message() {
     assert!(items.iter().any(|i| i.label == "No ranges"));
     let ko = build(&state, &[], None, Lang::Ko);
     assert_eq!(ko[1].label, "인증 실패");
+}
+
+#[test]
+fn connected_header_appends_latency_without_touching_other_items() {
+    use ssh_jumper_core::latency::Latency;
+    use ssh_jumper_core::tray_model::build_with_latency;
+
+    let p = profile("p1", &[("10.0.0.0/8", true)]);
+    let plain = build(&State::Connected, std::slice::from_ref(&p), Some("p1"), Lang::Ko);
+    let ms = build_with_latency(&State::Connected, Latency::Ms(42), std::slice::from_ref(&p), Some("p1"), Lang::Ko);
+    assert_eq!(plain[0].detail, "연결됨");
+    assert_eq!(ms[0].detail, "연결됨 · 42ms");
+    assert_eq!(plain[1..], ms[1..], "지연 값은 스위치 줄에만 영향을 줘야 합니다");
+
+    let timeout = build_with_latency(&State::Connected, Latency::Timeout, std::slice::from_ref(&p), Some("p1"), Lang::En);
+    assert_eq!(timeout[0].detail, "Connected · No response");
+    for latency in [Latency::Pending, Latency::Unavailable] {
+        let items = build_with_latency(&State::Connected, latency, std::slice::from_ref(&p), Some("p1"), Lang::Ko);
+        assert_eq!(items[0].detail, "연결됨");
+    }
+    let stale = build_with_latency(&State::Connecting, Latency::Ms(42), std::slice::from_ref(&p), Some("p1"), Lang::Ko);
+    assert_eq!(stale[0].detail, "연결 중…", "연결 상태가 아니면 지연을 붙이지 않습니다");
 }

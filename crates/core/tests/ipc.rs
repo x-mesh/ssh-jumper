@@ -24,7 +24,7 @@ fn decodes_requests() {
     assert_eq!(cidrs[0].to_string(), "10.0.0.0/8");
     assert_eq!(cidrs.len(), 2);
     assert_eq!(listen_port, 12300);
-    assert_eq!(exclude, [Ipv4Addr::new(203, 0, 113, 5)]);
+    assert_eq!(exclude, ["203.0.113.5/32".parse::<ipnet::Ipv4Net>().unwrap()]);
 
     assert_eq!(
         decode_request("{\"op\":\"flush\"}\n").unwrap(),
@@ -91,7 +91,7 @@ fn request_round_trip() {
     let req = Request::SetRules {
         cidrs: vec!["10.0.0.0/8".parse().unwrap()],
         listen_port: 12300,
-        exclude: vec![Ipv4Addr::new(1, 2, 3, 4)],
+        exclude: vec!["1.2.3.4/32".parse().unwrap(), "10.9.0.0/16".parse().unwrap()],
     };
     let line = encode_request(&req);
     assert!(line.ends_with('\n'));
@@ -134,4 +134,63 @@ fn response_wire_format() {
     let resp: Response = decode_request("{}").unwrap_err().into();
     assert_eq!(resp.code, Some(ErrorCode::BadRequest));
     assert!(!resp.ok);
+}
+
+#[test]
+fn exclude_accepts_ranges_and_rejects_injection() {
+    let Request::SetRules { exclude, .. } = decode_request(
+        r#"{"op":"set_rules","cidrs":["10.0.0.0/8"],"listen_port":2000,"exclude":["10.0.5.9/24","192.0.2.1"]}"#,
+    )
+    .unwrap() else {
+        panic!()
+    };
+    assert_eq!(exclude[0].to_string(), "10.0.5.0/24");
+    assert_eq!(exclude[1].to_string(), "192.0.2.1/32");
+    assert!(
+        decode_request(r#"{"op":"set_rules","cidrs":[],"listen_port":2000,"exclude":["10.0.0.0/8\npass all"]}"#)
+            .is_err()
+    );
+}
+
+#[test]
+fn resolver_requests_round_trip_and_normalize() {
+    let req = Request::SetResolvers {
+        domains: vec!["corp.example.com".into(), "internal".into()],
+        port: 5300,
+    };
+    let line = encode_request(&req);
+    assert_eq!(line, "{\"op\":\"set_resolvers\",\"domains\":[\"corp.example.com\",\"internal\"],\"port\":5300}\n");
+    assert_eq!(decode_request(&line).unwrap(), req);
+    assert_eq!(encode_request(&Request::ClearResolvers), "{\"op\":\"clear_resolvers\"}\n");
+    assert_eq!(decode_request("{\"op\":\"clear_resolvers\"}").unwrap(), Request::ClearResolvers);
+
+    let upper = decode_request(r#"{"op":"set_resolvers","domains":["Corp.Example.COM","corp.example.com"],"port":2000}"#).unwrap();
+    assert_eq!(
+        upper,
+        Request::SetResolvers {
+            domains: vec!["corp.example.com".into()],
+            port: 2000
+        }
+    );
+    assert!(matches!(
+        decode_request(r#"{"op":"set_resolvers","domains":[],"port":2000}"#),
+        Ok(Request::SetResolvers { .. })
+    ));
+}
+
+#[test]
+fn resolver_requests_reject_injection_and_bad_values() {
+    for domain in ["../etc/passwd", "a/b", "x\\nnameserver 1.1.1.1", "..", "a..b", "foo.local", "", "a b", "-a.com"] {
+        bad(&format!(r#"{{"op":"set_resolvers","domains":["ok.com","{domain}"],"port":2000}}"#));
+    }
+    bad(r#"{"op":"set_resolvers","domains":["a.com"],"port":1023}"#);
+    bad(r#"{"op":"set_resolvers","domains":["a.com"],"port":70000}"#);
+    bad(r#"{"op":"set_resolvers","domains":["a.com"]}"#);
+    bad(r#"{"op":"clear_resolvers","extra":1}"#);
+    let many = |n: usize| {
+        let names: Vec<String> = (0..n).map(|i| format!("\"d{i}.com\"")).collect();
+        format!(r#"{{"op":"set_resolvers","domains":[{}],"port":2000}}"#, names.join(","))
+    };
+    assert!(decode_request(&many(16)).is_ok());
+    bad(&many(17));
 }

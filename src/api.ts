@@ -30,6 +30,10 @@ export interface Profile {
   ssh: SshConfig;
   cidrs: CidrEntry[];
   forwards: Forward[];
+  /** 켜진 대역 안에서 터널로 보내지 않을 대역 */
+  exclude?: string[];
+  /** 이 도메인의 DNS 질의를 터널 너머의 서버에 묻는다 */
+  dns?: { server: string; domains: string[] } | null;
 }
 
 export type ConnectionState =
@@ -47,10 +51,16 @@ export interface Status {
   reconnect_attempt: number;
   reconnect_max: number;
   cidrs: CidrEntry[];
+  /** 연결된 동안 마지막으로 잰 터널 왕복 시간(ms). 재지 못했으면 null */
+  latency_ms: number | null;
+  /** ok: 측정값 있음, timeout: 응답 없음, unavailable: 서버가 측정을 거부해 안 잼, pending: 아직 */
+  latency_state: "pending" | "ok" | "timeout" | "unavailable";
 }
 
 export interface HostTraffic {
   ip: string;
+  /** DNS 릴레이를 거쳐 알게 된 이름. 모르면 null */
+  name: string | null;
   bytes_out: number;
   bytes_in: number;
   active: number;
@@ -96,6 +106,13 @@ export interface HostDefaults {
   jump: string[];
 }
 
+export interface RouteCandidate {
+  cidr: string;
+  dev: string | null;
+  via: string | null;
+}
+
+export const suggestRoutes = (ssh: SshConfig) => invoke<RouteCandidate[]>("suggest_routes", { ssh });
 export const listIdentityFiles = () => invoke<string[]>("list_identity_files");
 export const resolveSshHost = (alias: string, configFile: string | null) =>
   invoke<HostDefaults>("resolve_ssh_host", { alias, configFile });
@@ -112,10 +129,32 @@ export type OnExhausted = "release" | "block";
 
 export type LanguageSetting = "system" | "ko" | "en";
 
+export type AutoConnectMode = "off" | "launch" | "network";
+
+export interface TrustedNetwork {
+  gateway_ip: string;
+  /** 소문자 두 자리 16진수를 ':'로 이은 형식 */
+  gateway_mac: string;
+  label: string;
+}
+
+export interface AutoConnect {
+  mode: AutoConnectMode;
+  profile_id: string | null;
+  trusted: TrustedNetwork[];
+}
+
 export interface AppSettings {
   reconnect: { max_retries: number; on_exhausted: OnExhausted };
   notify: boolean;
   language: LanguageSetting;
+  auto_connect: AutoConnect;
+}
+
+export interface CurrentNetwork {
+  gateway_ip: string;
+  gateway_mac: string;
+  interface: string;
 }
 
 export interface LoginItemStatus {
@@ -127,6 +166,8 @@ export interface LoginItemStatus {
 export const MAX_RETRIES_LIMIT = 10;
 export const getSettings = () => invoke<AppSettings>("get_settings");
 export const saveSettings = (settings: AppSettings) => invoke<void>("save_settings", { settings });
+/** 기본 경로가 없거나 게이트웨이 MAC을 아직 모르면 null */
+export const getCurrentNetwork = () => invoke<CurrentNetwork | null>("get_current_network");
 export const getLanguage = () => invoke<"ko" | "en">("get_language");
 export const getLoginItem = () => invoke<LoginItemStatus>("get_login_item");
 export const setLoginItem = (enabled: boolean) => invoke<LoginItemStatus>("set_login_item", { enabled });

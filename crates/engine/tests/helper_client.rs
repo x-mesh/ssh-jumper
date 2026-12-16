@@ -49,7 +49,7 @@ async fn sends_requests_and_reads_responses() {
     let client = HelperClient::new(client_end);
 
     let set = cidr::validate_set(&["10.0.0.0/8"]).unwrap();
-    client.set_rules(&set, 12345, &["192.0.2.7".parse().unwrap()]).await.unwrap();
+    client.set_rules(&set, 12345, &["192.0.2.7/32".parse().unwrap()]).await.unwrap();
     client.flush().await.unwrap();
     let dst = client.natlook(addr("127.0.0.1:50000"), addr("127.0.0.1:12345")).await.unwrap();
     assert_eq!(dst, addr("10.1.2.3:443"));
@@ -62,7 +62,7 @@ async fn sends_requests_and_reads_responses() {
         Request::SetRules {
             cidrs: set.nets.clone(),
             listen_port: 12345,
-            exclude: vec!["192.0.2.7".parse().unwrap()],
+            exclude: vec!["192.0.2.7/32".parse().unwrap()],
         }
     );
     assert_eq!(seen[1], Request::Flush);

@@ -2,7 +2,9 @@ use std::sync::Arc;
 
 use ssh_jumper_core::logbuf::Level;
 
+pub mod dns;
 pub mod helper_client;
+pub mod latency;
 pub mod proxy;
 pub mod session;
 pub mod ssh;
