@@ -70,6 +70,20 @@ function buildShell(): void {
 let current: View | null = null;
 let currentId: RouteId | null = null;
 
+/** 다른 화면으로 넘기는 일회성 요청. hash에 두면 뒤로 가기나 언어 변경으로 다시 마운트될 때 되풀이된다. */
+type Intent = { kind: "newProfile"; host: string } | { kind: "connect"; profileId: string };
+let pendingIntent: Intent | null = null;
+
+function navigate(id: RouteId, intent: Intent): void {
+  pendingIntent = intent;
+  if (location.hash === `#${id}`) {
+    show(id, true);
+    render();
+  } else {
+    location.hash = `#${id}`;
+  }
+}
+
 const routeFromHash = (): RouteId =>
   ROUTES.find((r) => `#${r.id}` === location.hash)?.id ?? "status";
 
@@ -81,12 +95,20 @@ function show(id: RouteId, force = false): void {
     else a.removeAttribute("aria-current");
   });
   viewRoot.innerHTML = "";
+  const intent = pendingIntent;
+  pendingIntent = null;
   switch (id) {
     case "status":
-      current = mountStatus(viewRoot, () => status);
+      current = mountStatus(viewRoot, () => status, {
+        connectId: intent?.kind === "connect" ? intent.profileId : undefined,
+        onNewProfile: (host) => navigate("profiles", { kind: "newProfile", host }),
+      });
       break;
     case "profiles":
-      current = mountProfiles(viewRoot, () => status, () => void poll());
+      current = mountProfiles(viewRoot, () => status, () => void poll(), {
+        newHost: intent?.kind === "newProfile" ? intent.host : undefined,
+        onSaveAndConnect: (profileId) => navigate("status", { kind: "connect", profileId }),
+      });
       break;
     case "traffic":
       current = mountTraffic(viewRoot, () => traffic, () => void poll());

@@ -150,10 +150,27 @@ function srInput(label: string, id: string, data: string, value: string, extra =
   return `<label class="jk-sr" for="${id}">${label}</label>${input(id, data, value, extra, cls)}`;
 }
 
+export interface ProfilesOptions {
+  /** 목록을 읽은 뒤 새 프로필을 연다. 값은 미리 채울 ssh 별칭이고, 빈 문자열이면 별칭 없이 연다. */
+  newHost?: string;
+  /** 저장한 새 프로필로 연결하러 간다. */
+  onSaveAndConnect: (profileId: string) => void;
+}
+
+/** 대역이나 DNS를 쓰면 헬퍼가 관리자 권한으로 떠야 해서 연결할 때 암호를 묻는다. */
+function needsAdmin(d: Draft): boolean {
+  return d.cidrs.some((c) => c.enabled) || d.dnsDomains.some((x) => x.trim() !== "");
+}
+
+function carriesNothing(d: Draft): boolean {
+  return d.forwards.length === 0 && !d.cidrs.some((c) => c.enabled);
+}
+
 export function mountProfiles(
   root: HTMLElement,
   getStatus: () => Status | null,
   onChanged: () => void,
+  options: ProfilesOptions,
 ): View {
   root.innerHTML = `
     <div class="sj-view">
@@ -183,6 +200,7 @@ export function mountProfiles(
   let saveError = "";
   let saveOk = false;
   let confirmDelete = false;
+  let confirmEmptyConnect = false;
   let knownHosts = new Set<string>();
   let hostHint = "";
   type RouteFind =
@@ -353,11 +371,21 @@ export function mountProfiles(
       ? `<div class="sj-fw sj-fw-head" aria-hidden="true"><span>${t("profiles.fwdColKind")}</span><span>${t("profiles.fwdColBind")}</span><span>${t("profiles.fwdColListen")}</span><span>${t("profiles.fwdColDestHost")}</span><span>${t("profiles.fwdColDestPort")}</span><span></span></div>`
       : "";
     const enabledCount = d.cidrs.filter((c) => c.enabled).length;
+    const offerConnect = canSaveAndConnect();
     const footMessage = saveError
       ? `<p class="jk-error" role="alert">${icon("info", "jk-i-s")} ${esc(saveError)}</p>`
-      : saveOk
-        ? `<p class="jk-hint" role="status">${t("profiles.saved")}</p>`
-        : "";
+      : confirmEmptyConnect
+        ? `<p class="jk-hint" role="alert">${icon("info", "jk-i-s")} ${t("profiles.connectNothing")}</p>`
+        : saveOk
+          ? `<p class="jk-hint" role="status">${t("profiles.saved")}</p>`
+          : offerConnect && needsAdmin(d)
+            ? `<p class="jk-hint">${t("profiles.connectNeedsAdmin")}</p>`
+            : "";
+    // Enter는 폼의 첫 submit 버튼을 누르므로, 관리자 암호 창까지 가는 '저장하고 연결'은 뒤에 둔다.
+    const submitButtons = offerConnect
+      ? `<button type="submit" class="jk-btn">${icon("check")} ${t("profiles.save")}</button>
+          <button type="submit" class="jk-btn jk-btn-primary" name="then" value="connect">${icon("link")} ${t("profiles.saveConnect")}</button>`
+      : `<button type="submit" class="jk-btn jk-btn-primary">${icon("check")} ${t("profiles.save")}</button>`;
 
     editor.innerHTML = `
       <form id="pf-form" style="display:grid;grid-template-rows:minmax(0,1fr) auto;min-height:0" novalidate>
@@ -421,11 +449,16 @@ export function mountProfiles(
         <div class="sj-view-foot">
           ${isNew ? "" : `<button type="button" class="jk-btn jk-btn-danger-soft" data-act="delete">${icon("close")} ${confirmDelete ? t("profiles.deleteConfirm") : t("profiles.delete")}</button>`}
           <div class="sj-grow">${footMessage}</div>
-          <button type="submit" class="jk-btn jk-btn-primary">${icon("check")} ${t("profiles.save")}</button>
+          ${submitButtons}
         </div>
       </form>`;
     applyMessages();
   };
+
+  /** 연결 중에 누르면 백엔드가 지금 연결을 끊고 넘어가므로, 연결이 없을 때 새 프로필에만 준다. */
+  function canSaveAndConnect(): boolean {
+    return isNew && getStatus()?.state === "disconnected";
+  }
 
   function routePanel(): string {
     if (!draft) return "";
@@ -494,6 +527,7 @@ export function mountProfiles(
     saveError = "";
     saveOk = false;
     confirmDelete = false;
+    confirmEmptyConnect = false;
     if (draft) loadHosts(configArg(draft.configFile));
     renderAll();
   };
@@ -529,7 +563,9 @@ export function mountProfiles(
       keyList.innerHTML = keys.map((k) => `<option value="${esc(k)}"></option>`).join("");
     })
     .catch((e) => showLoadError(t("profiles.keysFailed", { error: errorText(e) })));
-  void reload();
+  void reload().then(() => {
+    if (options.newHost !== undefined) startNew(options.newHost);
+  });
 
   const fillFromConfig = (alias: string) => {
     const target = draft;
@@ -560,14 +596,19 @@ export function mountProfiles(
     if (el.dataset.k === "configFile" && draft) loadHosts(configArg(draft.configFile));
   });
 
-  root.querySelector("#pf-add")!.addEventListener("click", () => {
+  function startNew(host: string): void {
     select(null);
     draft = newDraft();
     isNew = true;
+    // fillFromConfig는 응답이 왔을 때 draft.host가 별칭과 같아야 반영한다.
+    draft.host = host;
+    draft.name = host;
     renderAll();
     editor.querySelector<HTMLInputElement>("#pf-name")?.focus();
-    fillFromConfig("");
-  });
+    fillFromConfig(host);
+  }
+
+  root.querySelector("#pf-add")!.addEventListener("click", () => startNew(""));
 
   list.addEventListener("change", () => {
     const picked = profiles.find((p) => p.id === list.value);
@@ -580,6 +621,7 @@ export function mountProfiles(
     if (!draft || !k) return;
     const i = Number(el.dataset.i);
     saveOk = false;
+    confirmEmptyConnect = false;
     switch (k) {
       case "name": case "host": case "user": case "port": case "identity": case "configFile":
         draft[k] = el.value;
@@ -656,6 +698,7 @@ export function mountProfiles(
     const act = btn.dataset.act;
     if (act !== "delete") confirmDelete = false;
     saveOk = false;
+    confirmEmptyConnect = false;
     switch (act) {
       case "add-jump": draft.jump.push(""); renderEditor(); editor.querySelector<HTMLInputElement>(`#pf-jump-${draft.jump.length - 1}`)?.focus(); return;
       case "del-jump": draft.jump.splice(i, 1); break;
@@ -707,20 +750,29 @@ export function mountProfiles(
 
   editor.addEventListener("submit", (ev) => {
     ev.preventDefault();
-    void save();
+    const submitter = (ev as SubmitEvent).submitter as HTMLButtonElement | null;
+    void save(submitter?.value === "connect");
   });
 
-  const save = async () => {
+  const save = async (thenConnect: boolean) => {
     if (!draft) return;
     submitted = true;
     saveError = "";
     saveOk = false;
     const hasError = [...messages().values()].some((m) => m.kind === "error");
     if (hasError) {
+      confirmEmptyConnect = false;
       renderEditor();
       editor.querySelector<HTMLElement>("[aria-invalid=true]")?.focus();
       return;
     }
+    const connectAfter = thenConnect && canSaveAndConnect();
+    if (connectAfter && carriesNothing(draft) && !confirmEmptyConnect) {
+      confirmEmptyConnect = true;
+      renderEditor();
+      return;
+    }
+    confirmEmptyConnect = false;
     const id = draft.id;
     try {
       await saveProfile(toProfile(draft));
@@ -730,6 +782,10 @@ export function mountProfiles(
       return;
     }
     onChanged();
+    if (connectAfter) {
+      options.onSaveAndConnect(id);
+      return;
+    }
     await reload(id);
     saveOk = true;
     renderEditor();
