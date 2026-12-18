@@ -2890,7 +2890,7 @@ dependencies = [
 
 [[package]]
 name = "ssh-jumper"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "muda",
  "objc2",
@@ -2909,7 +2909,7 @@ dependencies = [
 
 [[package]]
 name = "ssh-jumper-core"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "ipnet",
  "serde",
@@ -2919,7 +2919,7 @@ dependencies = [
 
 [[package]]
 name = "ssh-jumper-engine"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "ipnet",
  "serde_json",
@@ -2930,7 +2930,7 @@ dependencies = [
 
 [[package]]
 name = "ssh-jumper-helper"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "libc",
  "serde_json",
