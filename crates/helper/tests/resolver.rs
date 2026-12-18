@@ -6,6 +6,7 @@ use ssh_jumper_core::dns::{RESOLVER_MARKER, resolver_contents};
 use ssh_jumper_core::i18n::L10n;
 use ssh_jumper_core::ipc::{ErrorCode, Response};
 use ssh_jumper_core::natlook::PfiocNatlook;
+use ssh_jumper_core::pf_rules::PfShow;
 use ssh_jumper_helper::resolver::ResolverDir;
 use ssh_jumper_helper::{PfBackend, Session};
 
@@ -148,6 +149,9 @@ impl PfBackend for NoPf {
     }
     fn lo_skip(&mut self) -> Result<bool, L10n> {
         Ok(false)
+    }
+    fn show(&mut self, _: PfShow) -> Result<String, L10n> {
+        Ok(String::new())
     }
     fn natlook(&mut self, q: &PfiocNatlook) -> Result<PfiocNatlook, L10n> {
         Ok(*q)

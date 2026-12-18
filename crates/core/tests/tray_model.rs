@@ -205,17 +205,35 @@ fn connected_header_appends_latency_without_touching_other_items() {
 
     let p = profile("p1", &[("10.0.0.0/8", true)]);
     let plain = build(&State::Connected, std::slice::from_ref(&p), Some("p1"), Lang::Ko);
-    let ms = build_with_latency(&State::Connected, Latency::Ms(42), std::slice::from_ref(&p), Some("p1"), Lang::Ko);
+    let ms = build_with_latency(&State::Connected, Latency::Ms(42), false, std::slice::from_ref(&p), Some("p1"), Lang::Ko);
     assert_eq!(plain[0].detail, "연결됨");
     assert_eq!(ms[0].detail, "연결됨 · 42ms");
     assert_eq!(plain[1..], ms[1..], "지연 값은 스위치 줄에만 영향을 줘야 합니다");
 
-    let timeout = build_with_latency(&State::Connected, Latency::Timeout, std::slice::from_ref(&p), Some("p1"), Lang::En);
+    let timeout = build_with_latency(&State::Connected, Latency::Timeout, false, std::slice::from_ref(&p), Some("p1"), Lang::En);
     assert_eq!(timeout[0].detail, "Connected · No response");
     for latency in [Latency::Pending, Latency::Unavailable] {
-        let items = build_with_latency(&State::Connected, latency, std::slice::from_ref(&p), Some("p1"), Lang::Ko);
+        let items = build_with_latency(&State::Connected, latency, false, std::slice::from_ref(&p), Some("p1"), Lang::Ko);
         assert_eq!(items[0].detail, "연결됨");
     }
-    let stale = build_with_latency(&State::Connecting, Latency::Ms(42), std::slice::from_ref(&p), Some("p1"), Lang::Ko);
+    let stale = build_with_latency(&State::Connecting, Latency::Ms(42), false, std::slice::from_ref(&p), Some("p1"), Lang::Ko);
     assert_eq!(stale[0].detail, "연결 중…", "연결 상태가 아니면 지연을 붙이지 않습니다");
+}
+
+#[test]
+fn pf_conflict_adds_a_short_warning_line_under_the_switch() {
+    use ssh_jumper_core::latency::Latency;
+    use ssh_jumper_core::tray_model::build_with_latency;
+    let p = profile("p1", &[("10.0.0.0/8", true)]);
+    let calm = build_with_latency(&State::Connected, Latency::Pending, false, std::slice::from_ref(&p), Some("p1"), Lang::Ko);
+    assert!(calm.iter().all(|i| i.id != "pf-warning"));
+
+    let ko = build_with_latency(&State::Connected, Latency::Pending, true, std::slice::from_ref(&p), Some("p1"), Lang::Ko);
+    let line = find(&ko, "pf-warning");
+    assert_eq!((line.kind, line.enabled), (ItemKind::Info, false));
+    assert_eq!(line.label, "pf 충돌: 대역 트래픽이 터널로 가지 않습니다");
+    assert_eq!(ko[1].id, "pf-warning", "스위치 바로 아래에 둔다");
+
+    let en = build_with_latency(&State::Connected, Latency::Pending, true, std::slice::from_ref(&p), Some("p1"), Lang::En);
+    assert_eq!(find(&en, "pf-warning").label, "pf conflict: range traffic is not tunneled");
 }

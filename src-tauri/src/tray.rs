@@ -28,6 +28,8 @@ pub struct TrayState {
     last_state: Mutex<State>,
     last: Mutex<Vec<ModelItem>>,
     last_error: Mutex<Option<String>>,
+    /// 마지막으로 본 pf 경고. 새로 생기거나 바뀔 때만 알린다.
+    last_pf_warning: Mutex<Option<L10n>>,
 }
 
 pub fn init(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
@@ -73,6 +75,7 @@ pub fn init(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
         last_state: Mutex::new(app.state::<AppCore>().engine_state()),
         last: Mutex::new(items),
         last_error: Mutex::new(None),
+        last_pf_warning: Mutex::new(None),
     });
 
     // 재연결 같은 비동기 상태 변화와 프로필 저장을 메뉴에 반영한다.
@@ -108,6 +111,7 @@ fn current_items(app: &AppHandle) -> Result<Vec<ModelItem>, AppError> {
     Ok(tray_model::build_with_latency(
         &state,
         core.latency(),
+        core.pf_warning().is_some(),
         &profiles,
         selected.as_ref().map(|p| p.id.as_str()),
         core.lang(),
@@ -162,10 +166,46 @@ fn notify_transition(app: &AppHandle, tray_state: &TrayState) {
     }
 }
 
+/// pf 경고가 새로 생기거나 내용이 바뀌면 설정에 따라 한 번 알린다. 사라질 때는 알리지 않는다.
+fn notify_pf_warning(app: &AppHandle, tray_state: &TrayState) {
+    let core = app.state::<AppCore>();
+    let next = core.pf_warning();
+    {
+        let mut last = tray_state.last_pf_warning.lock().expect("트레이 잠금이 오염되었습니다");
+        if *last == next {
+            return;
+        }
+        *last = next.clone();
+    }
+    let Some(warning) = next else {
+        return;
+    };
+    match core.get_settings() {
+        Ok(settings) if settings.notify => {}
+        Ok(_) => return,
+        Err(e) => {
+            core.report_error(&format!("알림 설정을 읽지 못해 pf 충돌을 알리지 않습니다: {e}"));
+            return;
+        }
+    }
+    let lang = core.lang();
+    let title = L10n::new("pf 충돌", "pf conflict");
+    if let Err(e) = app
+        .notification()
+        .builder()
+        .title(title.get(lang))
+        .body(warning.get(lang))
+        .show()
+    {
+        core.report_error(&format!("알림을 보내지 못했습니다: {e}"));
+    }
+}
+
 /// 메뉴 내용이 바뀐 경우에만 메뉴를 다시 만든다. 아이콘은 연결 여부가 바뀔 때만 바꾼다.
 pub fn refresh(app: &AppHandle) -> tauri::Result<()> {
     let tray_state = app.state::<TrayState>();
     notify_transition(app, &tray_state);
+    notify_pf_warning(app, &tray_state);
     let connected = is_connected(app);
     {
         let mut last_connected = tray_state.last_connected.lock().expect("트레이 잠금이 오염되었습니다");

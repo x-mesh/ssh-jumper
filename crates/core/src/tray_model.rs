@@ -36,6 +36,7 @@ pub enum Command {
 }
 
 pub const ID_STATUS: &str = "status";
+pub const ID_PF_WARNING: &str = "pf-warning";
 pub const ID_CONNECT: &str = "connect";
 pub const ID_DISCONNECT: &str = "disconnect";
 pub const ID_ALL: &str = "all";
@@ -80,14 +81,16 @@ pub fn build(
     active_profile: Option<&str>,
     lang: Lang,
 ) -> Vec<MenuItem> {
-    build_with_latency(status, Latency::Pending, profiles, active_profile, lang)
+    build_with_latency(status, Latency::Pending, false, profiles, active_profile, lang)
 }
 
 /// 연결된 상태에서는 스위치 아래 줄에 왕복 시간을 덧붙인다. 이 값은 스위치 줄에만 들어가므로
 /// 값이 바뀌어도 메뉴를 다시 만들지 않고 줄만 고쳐 쓴다(`tray::refresh`).
+/// `pf_conflict`이면 스위치 아래에 짧은 경고 줄을 넣는다. 사유와 해결 방법은 알림과 상태 화면이 보여 준다.
 pub fn build_with_latency(
     status: &State,
     latency: Latency,
+    pf_conflict: bool,
     profiles: &[Profile],
     active_profile: Option<&str>,
     lang: Lang,
@@ -113,6 +116,19 @@ pub fn build_with_latency(
     let mut items = vec![switch];
     if let State::Error { message } | State::Blocked { message } = status {
         items.push(item(ID_STATUS, message.get(lang), ItemKind::Info, false, false));
+    }
+    if pf_conflict {
+        items.push(item(
+            ID_PF_WARNING,
+            L10n::new(
+                "pf 충돌: 대역 트래픽이 터널로 가지 않습니다",
+                "pf conflict: range traffic is not tunneled",
+            )
+            .get(lang),
+            ItemKind::Info,
+            false,
+            false,
+        ));
     }
     items.push(separator());
 

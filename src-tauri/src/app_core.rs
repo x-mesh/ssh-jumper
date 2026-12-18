@@ -144,6 +144,8 @@ pub struct Status {
     pub latency_ms: Option<u32>,
     /// `pending`, `ok`, `timeout`, `unavailable` 중 하나다. 연결되지 않았으면 `pending`이다.
     pub latency_state: String,
+    /// 다른 프로그램이 pf를 바꿔 대역 트래픽이 터널로 가지 않을 때의 사유와 해결 방법.
+    pub pf_warning: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -465,6 +467,15 @@ impl AppCore {
         }
     }
 
+    /// 규칙이 걸려 있을 수 있는 상태에서만 경고를 낸다. 끊긴 뒤 남은 값은 보이지 않는다.
+    pub fn pf_warning(&self) -> Option<L10n> {
+        if self.engine.state().is_active() {
+            self.engine.pf_warning()
+        } else {
+            None
+        }
+    }
+
     fn connected_params(&self, profile: &Profile) -> Result<ConnectParams, AppError> {
         let mut ssh = profile.ssh.clone();
         ssh.config_file = self.config_path(ssh.config_file.as_deref());
@@ -653,6 +664,7 @@ impl AppCore {
             cidrs,
             latency_ms: latency.ms(),
             latency_state: latency.name().to_string(),
+            pf_warning: self.pf_warning().map(|w| w.get(lang).to_string()),
         })
     }
 

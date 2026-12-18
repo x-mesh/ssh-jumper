@@ -10,7 +10,7 @@ use ssh_jumper_core::accounting::{BucketSnapshot, Table};
 use ssh_jumper_core::cidr::{self, CidrError, ValidatedSet};
 use ssh_jumper_core::hostnames::HostNames;
 use ssh_jumper_core::i18n::L10n;
-use ssh_jumper_core::ipc::MAX_EXCLUDE;
+use ssh_jumper_core::ipc::{ErrorCode, MAX_EXCLUDE};
 use ssh_jumper_core::latency::Latency;
 use ssh_jumper_core::logbuf::Level;
 use ssh_jumper_core::profile::{Forward, SshConfig};
@@ -32,6 +32,20 @@ const HELPER_CONNECT_INTERVAL: Duration = Duration::from_millis(100);
 const SOURCE: &str = "session";
 /// 서버의 ssh 포트를 프로필이 비워 둘 때(0) 쓰는 기본값.
 const DEFAULT_SSH_PORT: u16 = 22;
+/// 다른 프로그램이 pf를 바꿨는지 보는 주기. 검사 동안 헬퍼가 natlook을 처리하지 못해 새 연결이
+/// 잠깐 기다리므로 짧게 잡지 않는다.
+pub const PF_CHECK_INTERVAL: Duration = Duration::from_secs(20);
+
+/// 다른 프로그램이 pf를 바꿔 걸어 둔 규칙이 동작하지 않는다는 경고. 없으면 `None`.
+pub type SharedPfWarning = Arc<Mutex<Option<L10n>>>;
+
+/// 충돌로 볼 헬퍼 응답 코드. `PfctlFailed`처럼 검사 자체가 실패한 경우는 경고하지 않는다.
+fn is_pf_conflict(code: ErrorCode) -> bool {
+    matches!(
+        code,
+        ErrorCode::PfDisabled | ErrorCode::RulesMissing | ErrorCode::AnchorDetached | ErrorCode::LoSkip
+    )
+}
 
 /// 관리자 권한 헬퍼를 띄운다. 이미 떠 있는지는 구현이 판단한다.
 pub trait HelperLauncher: Send + Sync + 'static {
@@ -73,6 +87,7 @@ enum Msg {
     SetEnabled(ValidatedSet, Ack),
     Ssh(u64, SshEvent),
     Retry(u64),
+    CheckPf,
 }
 
 pub struct Session {
@@ -81,7 +96,9 @@ pub struct Session {
     table: SharedTable,
     names: Arc<HostNames>,
     latency: SharedLatency,
+    pf_warning: SharedPfWarning,
     task: JoinHandle<()>,
+    pf_ticker: JoinHandle<()>,
 }
 
 fn empty_set() -> ValidatedSet {
@@ -98,6 +115,7 @@ impl Session {
         let table: SharedTable = Arc::new(RwLock::new(Arc::new(Table::new(&[]))));
         let names = Arc::new(HostNames::default());
         let latency: SharedLatency = Arc::new(Mutex::new(Latency::Pending));
+        let pf_warning: SharedPfWarning = Arc::default();
         let actor = Actor {
             cfg: config,
             launcher,
@@ -111,6 +129,7 @@ impl Session {
             table: table.clone(),
             names: names.clone(),
             latency: latency.clone(),
+            pf_warning: pf_warning.clone(),
             prober: None,
             helper: None,
             proxy: None,
@@ -121,13 +140,27 @@ impl Session {
             resolvers_set: None,
         };
         let task = tokio::spawn(actor.run(rx));
+        let ticker_tx = tx.clone();
+        let pf_ticker = tokio::spawn(async move {
+            let mut ticks = tokio::time::interval(PF_CHECK_INTERVAL);
+            ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            ticks.tick().await;
+            loop {
+                ticks.tick().await;
+                if ticker_tx.send(Msg::CheckPf).is_err() {
+                    break;
+                }
+            }
+        });
         Self {
             tx,
             state,
             table,
             names,
             latency,
+            pf_warning,
             task,
+            pf_ticker,
         }
     }
 
@@ -138,6 +171,11 @@ impl Session {
     /// 연결된 동안 마지막으로 잰 터널 왕복 시간.
     pub fn latency(&self) -> Latency {
         *self.latency.lock().expect("지연 잠금이 오염되었습니다")
+    }
+
+    /// 걸어 둔 규칙을 다른 프로그램이 무력화했으면 그 사유. 규칙이 없으면 늘 `None`이다.
+    pub fn pf_warning(&self) -> Option<L10n> {
+        self.pf_warning.lock().expect("pf 경고 잠금이 오염되었습니다").clone()
     }
 
     pub fn subscribe(&self) -> watch::Receiver<State> {
@@ -184,6 +222,7 @@ impl Session {
 impl Drop for Session {
     fn drop(&mut self) {
         self.task.abort();
+        self.pf_ticker.abort();
     }
 }
 
@@ -201,6 +240,7 @@ struct Actor<L> {
     table: SharedTable,
     names: Arc<HostNames>,
     latency: SharedLatency,
+    pf_warning: SharedPfWarning,
     /// 연결된 동안만 도는 지연 측정 작업.
     prober: Option<JoinHandle<()>>,
     helper: Option<Arc<HelperClient>>,
@@ -267,6 +307,7 @@ impl<L: HelperLauncher> Actor<L> {
                 Msg::Retry(epoch) if epoch == self.epoch => {
                     self.handle(Event::RetryTimerFired).await;
                 }
+                Msg::CheckPf => self.check_pf().await,
                 Msg::Ssh(..) | Msg::Retry(_) => {}
             }
         }
@@ -285,6 +326,43 @@ impl<L: HelperLauncher> Actor<L> {
     fn replace_enabled(&mut self, set: ValidatedSet) {
         *self.table.write().expect("집계표 잠금이 오염되었습니다") = Arc::new(Table::new(&set.nets));
         self.enabled = set;
+    }
+
+    fn set_pf_warning(&self, value: Option<L10n>) {
+        let mut slot = self.pf_warning.lock().expect("pf 경고 잠금이 오염되었습니다");
+        if *slot != value {
+            match &value {
+                Some(message) => self.log(Level::Warn, &format!("pf 충돌: {}", message.ko)),
+                None if slot.is_some() => self.log(Level::Info, "pf 충돌이 풀렸습니다"),
+                None => {}
+            }
+            *slot = value;
+        }
+    }
+
+    /// 규칙이 걸린 동안 다른 프로그램이 pf를 바꿨는지 본다. 차단 상태도 규칙이 걸려 있으니 본다.
+    async fn check_pf(&mut self) {
+        if !self.installed {
+            self.set_pf_warning(None);
+            return;
+        }
+        let Some(helper) = self.helper.clone() else {
+            return;
+        };
+        match helper.check_pf().await {
+            Ok(()) => self.set_pf_warning(None),
+            Err(HelperError::Rejected { code: Some(code), message }) if is_pf_conflict(code) => {
+                self.set_pf_warning(Some(message));
+            }
+            Err(HelperError::Rejected { message, .. }) => {
+                self.log(Level::Warn, &format!("pf 상태를 확인하지 못했습니다: {message}"));
+            }
+            Err(e) => {
+                self.log(Level::Error, &format!("pf 상태를 묻지 못했습니다: {e}"));
+                self.drop_helper();
+                self.handle(Event::HelperLost).await;
+            }
+        }
     }
 
     fn set_latency(&self, value: Latency) {
@@ -409,6 +487,7 @@ impl<L: HelperLauncher> Actor<L> {
 
     async fn flush(&mut self) {
         self.installed = false;
+        self.set_pf_warning(None);
         let Some(helper) = self.helper.clone() else {
             return;
         };
@@ -425,6 +504,7 @@ impl<L: HelperLauncher> Actor<L> {
         self.proxy = None;
         self.relay = None;
         self.installed = false;
+        self.set_pf_warning(None);
         self.resolvers_set = None;
     }
 
@@ -598,6 +678,8 @@ impl<L: HelperLauncher> Actor<L> {
         match helper.set_rules(&self.enabled, port, &self.exclude).await {
             Ok(()) => {
                 self.installed = true;
+                // 연결 전부터 다른 프로그램이 pf를 바꿔 두었으면 첫 주기를 기다리지 않고 바로 알린다.
+                let _ = self.tx.send(Msg::CheckPf);
                 None
             }
             Err(HelperError::Rejected { code, message }) => {

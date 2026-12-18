@@ -18,6 +18,8 @@ const ko = {
   "nav.logs": "로그",
   "nav.settings": "설정",
   "top.cidrsOn": "대역 {on}/{total} 켜짐",
+  "top.pfConflict": "pf 충돌",
+  "status.pfTitle": "pf 충돌로 대역 트래픽이 터널로 가지 않습니다",
   "top.pollError": "상태를 읽지 못했습니다: {error}",
   "top.langError": "언어 설정을 읽지 못해 시스템 언어를 씁니다: {error}",
 
@@ -324,6 +326,8 @@ const en: Record<Key, string> = {
   "nav.logs": "Logs",
   "nav.settings": "Settings",
   "top.cidrsOn": "{on}/{total} ranges on",
+  "top.pfConflict": "pf conflict",
+  "status.pfTitle": "A pf conflict is keeping range traffic out of the tunnel",
   "top.pollError": "Could not read status: {error}",
   "top.langError": "Could not read the language setting, so the system language is used: {error}",
 

@@ -55,6 +55,8 @@ export interface Status {
   latency_ms: number | null;
   /** ok: 측정값 있음, timeout: 응답 없음, unavailable: 서버가 측정을 거부해 안 잼, pending: 아직 */
   latency_state: "pending" | "ok" | "timeout" | "unavailable";
+  /** 다른 프로그램이 pf를 바꿔 대역 트래픽이 터널로 가지 않을 때의 사유와 해결 방법. 없으면 null */
+  pf_warning: string | null;
 }
 
 export interface HostTraffic {

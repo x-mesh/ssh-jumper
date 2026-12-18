@@ -32,6 +32,8 @@ pub enum Request {
         port: u16,
     },
     ClearResolvers,
+    /// 걸어 둔 규칙이 아직 동작하는지 본다. 인자가 없어 pfctl 인자에 요청 문자열이 들어가지 않는다.
+    CheckPf,
 }
 
 #[derive(Deserialize)]
@@ -52,6 +54,7 @@ enum RawRequest {
         port: u16,
     },
     ClearResolvers {},
+    CheckPf {},
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -91,6 +94,7 @@ pub fn decode_request(line: &str) -> Result<Request, DecodeError> {
         RawRequest::Flush {} => Ok(Request::Flush),
         RawRequest::Natlook { peer, local } => Ok(Request::Natlook { peer, local }),
         RawRequest::ClearResolvers {} => Ok(Request::ClearResolvers),
+        RawRequest::CheckPf {} => Ok(Request::CheckPf),
         RawRequest::SetResolvers { domains, port } => {
             if domains.len() > MAX_DOMAINS {
                 return Err(DecodeError(L10n::new(
@@ -167,6 +171,12 @@ pub enum ErrorCode {
     /// 같은 이름의 resolver 파일을 이 앱이 만들지 않았다.
     ResolverConflict,
     ResolverFailed,
+    /// 규칙을 건 뒤 다른 프로그램이 pf를 껐다.
+    PfDisabled,
+    /// 우리 anchor의 규칙이 지워졌다.
+    RulesMissing,
+    /// pf 메인 규칙에서 `com.apple/*` 참조가 빠져 우리 anchor가 평가되지 않는다.
+    AnchorDetached,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

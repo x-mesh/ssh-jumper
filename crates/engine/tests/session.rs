@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use ssh_jumper_core::i18n::L10n;
-use ssh_jumper_core::ipc::{self, Request, Response};
+use ssh_jumper_core::ipc::{self, ErrorCode, Request, Response};
 use ssh_jumper_core::logbuf::Level;
 use ssh_jumper_core::profile::SshConfig;
 use ssh_jumper_core::state::{OnExhausted, ReconnectPolicy, State};
@@ -30,6 +30,9 @@ struct Fixture {
     dir: PathBuf,
     launches: Arc<AtomicUsize>,
     requests: Arc<Mutex<Vec<Request>>>,
+    /// 가짜 헬퍼가 `check_pf`에 돌려줄 응답. 검사 요청은 `requests`에 남기지 않고 `pf_checks`로 센다.
+    pf_reply: Arc<Mutex<Response>>,
+    pf_checks: Arc<AtomicUsize>,
     logs: Arc<Mutex<Vec<String>>>,
     session: Session,
     socks: Option<TcpListener>,
@@ -92,13 +95,19 @@ async fn fixture_with(name: &str, launch_error: Option<&str>) -> Fixture {
     fs::create_dir_all(&dir).unwrap();
 
     let requests: Arc<Mutex<Vec<Request>>> = Arc::default();
+    let pf_reply = Arc::new(Mutex::new(Response::ok()));
+    let pf_checks = Arc::new(AtomicUsize::new(0));
     let socket = dir.join("h.sock");
     let helper = UnixListener::bind(&socket).unwrap();
     let seen = requests.clone();
+    let reply = pf_reply.clone();
+    let checks = pf_checks.clone();
     tokio::spawn(async move {
         loop {
             let (stream, _) = helper.accept().await.unwrap();
             let seen = seen.clone();
+            let reply = reply.clone();
+            let checks = checks.clone();
             tokio::spawn(async move {
                 let (r, mut w) = stream.into_split();
                 let mut lines = BufReader::new(r).lines();
@@ -106,9 +115,14 @@ async fn fixture_with(name: &str, launch_error: Option<&str>) -> Fixture {
                     let request = ipc::decode_request(&line).unwrap();
                     let response = match &request {
                         Request::Natlook { .. } => Response::dst("10.0.0.1:80".parse().unwrap()),
+                        Request::CheckPf => reply.lock().unwrap().clone(),
                         _ => Response::ok(),
                     };
-                    seen.lock().unwrap().push(request);
+                    if request == Request::CheckPf {
+                        checks.fetch_add(1, Ordering::SeqCst);
+                    } else {
+                        seen.lock().unwrap().push(request);
+                    }
                     w.write_all(ipc::encode_response(&response).as_bytes()).await.unwrap();
                 }
             });
@@ -133,6 +147,8 @@ async fn fixture_with(name: &str, launch_error: Option<&str>) -> Fixture {
         dir,
         launches,
         requests,
+        pf_reply,
+        pf_checks,
         logs,
         session,
         socks: Some(socks),
@@ -519,5 +535,57 @@ async fn latency_is_probed_while_connected_and_cleared_after_disconnect() {
 
     f.session.disconnect().await;
     assert_eq!(f.session.latency(), Latency::Pending);
+    fs::write(f.marker(), "").unwrap();
+}
+
+#[tokio::test]
+async fn pf_conflict_after_rules_shows_a_warning_until_cleared() {
+    let f = fixture("pfwarn").await;
+    let mut state = f.session.subscribe();
+    *f.pf_reply.lock().unwrap() = Response::error(ErrorCode::AnchorDetached, L10n::raw("detached"));
+
+    f.session.connect(params(&[], &["10.0.0.0/8"])).await;
+    wait_for(&mut state, |s| *s == State::Connected).await;
+    until("pf 경고", || f.session.pf_warning().is_some()).await;
+    assert_eq!(f.session.pf_warning(), Some(L10n::raw("detached")));
+    assert_eq!(f.session.state(), State::Connected, "경고만 하고 연결은 그대로 둔다");
+
+    *f.pf_reply.lock().unwrap() = Response::ok();
+    f.session.set_enabled(&["10.0.0.0/8".into(), "172.16.0.0/12".into()]).await.unwrap();
+    until("경고 해제", || f.session.pf_warning().is_none()).await;
+
+    *f.pf_reply.lock().unwrap() = Response::error(ErrorCode::RulesMissing, L10n::raw("missing"));
+    f.session.set_enabled(&["10.0.0.0/8".into()]).await.unwrap();
+    until("다시 경고", || f.session.pf_warning().is_some()).await;
+    f.session.disconnect().await;
+    assert_eq!(f.session.pf_warning(), None, "규칙을 비우면 경고도 지운다");
+    fs::write(f.marker(), "").unwrap();
+}
+
+#[tokio::test]
+async fn failed_pf_check_is_logged_but_not_a_warning() {
+    let f = fixture("pffail").await;
+    let mut state = f.session.subscribe();
+    *f.pf_reply.lock().unwrap() = Response::error(ErrorCode::PfctlFailed, L10n::raw("pfctl broke"));
+
+    f.session.connect(params(&[], &["10.0.0.0/8"])).await;
+    wait_for(&mut state, |s| *s == State::Connected).await;
+    until("pf 검사", || f.pf_checks.load(Ordering::SeqCst) >= 1).await;
+    until("로그", || f.logs.lock().unwrap().iter().any(|l| l.contains("pfctl broke"))).await;
+    assert_eq!(f.session.pf_warning(), None);
+    assert_eq!(f.session.state(), State::Connected);
+    f.session.disconnect().await;
+    fs::write(f.marker(), "").unwrap();
+}
+
+#[tokio::test]
+async fn no_pf_check_without_ranges() {
+    let f = fixture("pfnone").await;
+    let mut state = f.session.subscribe();
+    f.session.connect(params(&[], &[])).await;
+    wait_for(&mut state, |s| *s == State::Connected).await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(f.pf_checks.load(Ordering::SeqCst), 0);
+    f.session.disconnect().await;
     fs::write(f.marker(), "").unwrap();
 }

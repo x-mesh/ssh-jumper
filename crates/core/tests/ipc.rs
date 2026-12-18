@@ -121,6 +121,9 @@ fn response_wire_format() {
         (ErrorCode::LoSkip, "lo_skip"),
         (ErrorCode::PfctlFailed, "pfctl_failed"),
         (ErrorCode::NatlookFailed, "natlook_failed"),
+        (ErrorCode::PfDisabled, "pf_disabled"),
+        (ErrorCode::RulesMissing, "rules_missing"),
+        (ErrorCode::AnchorDetached, "anchor_detached"),
     ] {
         let line = encode_response(&Response::error(code, L10n::raw("x")));
         assert!(line.contains(&format!("\"code\":\"{name}\"")));
@@ -163,6 +166,8 @@ fn resolver_requests_round_trip_and_normalize() {
     assert_eq!(decode_request(&line).unwrap(), req);
     assert_eq!(encode_request(&Request::ClearResolvers), "{\"op\":\"clear_resolvers\"}\n");
     assert_eq!(decode_request("{\"op\":\"clear_resolvers\"}").unwrap(), Request::ClearResolvers);
+    assert_eq!(encode_request(&Request::CheckPf), "{\"op\":\"check_pf\"}\n");
+    assert_eq!(decode_request("{\"op\":\"check_pf\"}").unwrap(), Request::CheckPf);
 
     let upper = decode_request(r#"{"op":"set_resolvers","domains":["Corp.Example.COM","corp.example.com"],"port":2000}"#).unwrap();
     assert_eq!(
@@ -187,6 +192,7 @@ fn resolver_requests_reject_injection_and_bad_values() {
     bad(r#"{"op":"set_resolvers","domains":["a.com"],"port":70000}"#);
     bad(r#"{"op":"set_resolvers","domains":["a.com"]}"#);
     bad(r#"{"op":"clear_resolvers","extra":1}"#);
+    bad(r#"{"op":"check_pf","cidrs":["10.0.0.0/8"]}"#);
     let many = |n: usize| {
         let names: Vec<String> = (0..n).map(|i| format!("\"d{i}.com\"")).collect();
         format!(r#"{{"op":"set_resolvers","domains":[{}],"port":2000}}"#, names.join(","))

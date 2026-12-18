@@ -8,7 +8,7 @@ use std::process::{Command, Output, Stdio};
 
 use ssh_jumper_core::i18n::L10n;
 use ssh_jumper_core::natlook::{DIOCNATLOOK, PfiocNatlook};
-use ssh_jumper_core::pf_rules;
+use ssh_jumper_core::pf_rules::{self, PfShow};
 
 use crate::PfBackend;
 
@@ -113,6 +113,11 @@ impl PfBackend for PfctlBackend {
         Ok(pf_rules::lo_is_skipped(&String::from_utf8_lossy(
             &output.stdout,
         )))
+    }
+
+    fn show(&mut self, what: PfShow) -> Result<String, L10n> {
+        let output = pfctl(&pf_rules::show_args(what), None)?;
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
 
     fn natlook(&mut self, query: &PfiocNatlook) -> Result<PfiocNatlook, L10n> {

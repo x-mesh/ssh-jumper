@@ -145,12 +145,17 @@ export function mountStatus(root: HTMLElement, getStatus: () => Status | null, o
     const messages = [status.state === "error" || status.message ? status.message : null, actionError || null].filter(
       (m): m is string => !!m,
     );
-    errorBox.innerHTML = messages
-      .map(
-        (m) =>
-          `<div class="jk-callout jk-callout-error" role="alert"><span class="jk-callout-badge">${icon("alert")}</span><b>${esc(m)}</b></div>`,
-      )
-      .join("");
+    const pfWarning = status.pf_warning
+      ? `<div class="jk-callout jk-callout-error" role="alert"><span class="jk-callout-badge">${icon("alert")}</span><b>${t("status.pfTitle")}</b><p>${esc(status.pf_warning)}</p></div>`
+      : "";
+    errorBox.innerHTML =
+      pfWarning +
+      messages
+        .map(
+          (m) =>
+            `<div class="jk-callout jk-callout-error" role="alert"><span class="jk-callout-badge">${icon("alert")}</span><b>${esc(m)}</b></div>`,
+        )
+        .join("");
     // 연결이 남아 있으면 끊을 수 있어야 하므로, 시작 안내는 연결이 없을 때만 컨트롤을 대신한다.
     const firstRun = profilesLoaded && profiles.length === 0 && status.state === "disconnected";
     if (firstRun && start.hidden) renderStart();

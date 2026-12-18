@@ -1,0 +1,3 @@
+No ALTQ support in kernel
+ALTQ related functions disabled
+rdr pass on lo0 inet proto tcp from ! 127.0.0.1 to 10.20.0.0/16 -> 127.0.0.1 port 50598

@@ -32,6 +32,8 @@ pub trait Engine: Send + Sync + 'static {
     fn set_enabled(&self, cidrs: Vec<String>) -> BoxFuture<'_, Result<(), L10n>>;
     fn state(&self) -> State;
     fn latency(&self) -> Latency;
+    /// 다른 프로그램이 pf를 바꿔 규칙이 동작하지 않는다는 경고.
+    fn pf_warning(&self) -> Option<L10n>;
     fn snapshot(&self) -> Vec<BucketSnapshot>;
     fn reset_traffic(&self);
 }
@@ -137,6 +139,10 @@ impl Engine for SessionEngine {
 
     fn latency(&self) -> Latency {
         self.current().map_or(Latency::Pending, |s| s.latency())
+    }
+
+    fn pf_warning(&self) -> Option<L10n> {
+        self.current().and_then(|s| s.pf_warning())
     }
 
     fn snapshot(&self) -> Vec<BucketSnapshot> {

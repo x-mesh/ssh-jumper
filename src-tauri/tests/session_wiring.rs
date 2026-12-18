@@ -29,6 +29,7 @@ struct FakeEngine {
     policies: Mutex<Vec<ReconnectPolicy>>,
     dns: Mutex<Vec<Option<DnsParams>>>,
     latency: Mutex<Latency>,
+    pf_warning: Mutex<Option<L10n>>,
 }
 
 impl FakeEngine {
@@ -39,6 +40,7 @@ impl FakeEngine {
             policies: Mutex::new(Vec::new()),
             dns: Mutex::new(Vec::new()),
             latency: Mutex::new(Latency::Pending),
+            pf_warning: Mutex::new(None),
         })
     }
 
@@ -85,6 +87,10 @@ impl Engine for FakeEngine {
 
     fn latency(&self) -> Latency {
         *self.latency.lock().unwrap()
+    }
+
+    fn pf_warning(&self) -> Option<L10n> {
+        self.pf_warning.lock().unwrap().clone()
     }
 
     fn reset_traffic(&self) {
@@ -428,6 +434,21 @@ async fn status_reports_latency_only_while_connected() {
     core.disconnect().await;
     let status = core.get_status().unwrap();
     assert_eq!((status.latency_ms, status.latency_state.as_str()), (None, "pending"));
+}
+
+#[tokio::test]
+async fn status_reports_pf_warning_only_while_active() {
+    let (core, engine, _root) = setup("pfwarn");
+    core.save_profile(profile("a", "hostA", &[("10.0.0.0/8", true)])).unwrap();
+    *engine.pf_warning.lock().unwrap() = Some(L10n::new("pf 충돌", "pf conflict"));
+    assert_eq!(core.get_status().unwrap().pf_warning, None, "연결 전에는 남은 경고를 보이지 않는다");
+
+    core.connect("a").await.unwrap();
+    assert!(core.get_status().unwrap().pf_warning.is_some());
+    assert!(core.pf_warning().is_some());
+
+    core.disconnect().await;
+    assert_eq!(core.get_status().unwrap().pf_warning, None);
 }
 
 fn network(ip: &str, mac: &str) -> CurrentNetwork {

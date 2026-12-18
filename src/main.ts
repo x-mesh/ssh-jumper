@@ -165,7 +165,7 @@ function render(): void {
         status.state === "connected" && status.cidrs.length
           ? ` <span class="jk-hint">${t("top.cidrsOn", { on: status.cidrs.filter((c) => c.enabled).length, total: status.cidrs.length })}</span>`
           : ""
-      }`
+      }${status.pf_warning ? ` <span class="jk-tag jk-tag-red" title="${esc(status.pf_warning)}">${t("top.pfConflict")}</span>` : ""}`
     : "";
   const errorLine = pollError || langError;
   topError.hidden = errorLine === "";

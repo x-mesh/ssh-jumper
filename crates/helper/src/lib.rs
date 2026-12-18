@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use ssh_jumper_core::i18n::L10n;
 use ssh_jumper_core::ipc::{self, ErrorCode, MAX_LINE_BYTES, Request, Response};
 use ssh_jumper_core::natlook::{self, PfiocNatlook};
-use ssh_jumper_core::pf_rules;
+use ssh_jumper_core::pf_rules::{self, PfShow};
 
 use crate::resolver::{ResolverDir, ResolverError};
 
@@ -27,12 +27,16 @@ pub trait PfBackend {
     /// `lo0`에 skip 플래그가 있으면 true. 이 경우 rdr 규칙이 동작하지 않는다.
     fn lo_skip(&mut self) -> Result<bool, L10n>;
     fn natlook(&mut self, query: &PfiocNatlook) -> Result<PfiocNatlook, L10n>;
+    /// 규칙이 아직 동작하는지 볼 때 쓰는 `pfctl -s …` 출력.
+    fn show(&mut self, what: PfShow) -> Result<String, L10n>;
 }
 
 pub struct Session<B: PfBackend> {
     backend: B,
     resolvers: ResolverDir,
     token: Option<u64>,
+    /// 마지막으로 건 대역 수. 0이면 걸린 규칙이 없어 검사하지 않는다.
+    installed_cidrs: usize,
 }
 
 impl<B: PfBackend> Session<B> {
@@ -41,6 +45,7 @@ impl<B: PfBackend> Session<B> {
             backend,
             resolvers,
             token: None,
+            installed_cidrs: 0,
         }
     }
 
@@ -71,13 +76,18 @@ impl<B: PfBackend> Session<B> {
                     return self.flush_response();
                 }
                 let rules = pf_rules::render(&cidrs, listen_port, &exclude);
-                self.apply(&rules)
+                let response = self.apply(&rules);
+                if response.ok {
+                    self.installed_cidrs = cidrs.len();
+                }
+                response
             }
             Request::Flush => self.flush_response(),
             Request::SetResolvers { domains, port } => {
                 resolver_response(self.resolvers.set(&domains, port))
             }
             Request::ClearResolvers => resolver_response(self.resolvers.clear()),
+            Request::CheckPf => self.check_pf(),
             Request::Natlook { peer, local } => {
                 match self.backend.natlook(&natlook::query(peer, local)) {
                     Ok(result) => Response::dst(natlook::original_dst(&result)),
@@ -89,7 +99,10 @@ impl<B: PfBackend> Session<B> {
 
     fn flush_response(&mut self) -> Response {
         match self.backend.flush() {
-            Ok(()) => Response::ok(),
+            Ok(()) => {
+                self.installed_cidrs = 0;
+                Response::ok()
+            }
             Err(e) => Response::error(ErrorCode::PfctlFailed, e),
         }
     }
@@ -112,11 +125,83 @@ impl<B: PfBackend> Session<B> {
         if let Err(e) = self.backend.load_rules(rules) {
             return Response::error(ErrorCode::PfctlFailed, e);
         }
+        // 다른 프로그램이 `pfctl -d`로 껐으면 들고 있는 토큰으로는 다시 켜지지 않는다. 새 토큰으로 켠다.
+        if self.token.is_some()
+            && self.pf_disabled()
+            && let Some(stale) = self.token.take()
+        {
+            // pf가 꺼지며 무효가 된 토큰일 수 있다. 반납 실패는 새로 켜는 데 지장이 없어 무시한다.
+            let _ = self.backend.release(stale);
+        }
         if self.token.is_none() {
             match self.backend.enable() {
                 Ok(token) => self.token = Some(token),
                 Err(e) => return Response::error(ErrorCode::PfctlFailed, e),
             }
+        }
+        Response::ok()
+    }
+
+    fn pf_disabled(&mut self) -> bool {
+        matches!(
+            self.backend.show(PfShow::Info).map(|info| pf_rules::pf_enabled(&info)),
+            Ok(Some(false))
+        )
+    }
+
+    fn read(&mut self, what: PfShow) -> Result<String, Response> {
+        self.backend
+            .show(what)
+            .map_err(|e| Response::error(ErrorCode::PfctlFailed, e))
+    }
+
+    /// 걸어 둔 규칙을 다른 프로그램이 무력화했는지 본다. 읽기만 하고 아무것도 바꾸지 않는다.
+    /// 검사 자체가 실패하면 `PfctlFailed`로 돌려 충돌과 구분한다.
+    fn check_pf(&mut self) -> Response {
+        if self.installed_cidrs == 0 {
+            return Response::ok();
+        }
+        if let Some(rejection) = self.check_lo() {
+            return rejection;
+        }
+        let info = match self.read(PfShow::Info) {
+            Ok(text) => text,
+            Err(r) => return r,
+        };
+        if pf_rules::pf_enabled(&info) == Some(false) {
+            return Response::error(
+                ErrorCode::PfDisabled,
+                L10n::new(
+                    "다른 프로그램이 pf를 꺼서 대역 트래픽이 터널로 가지 않습니다. 연결을 껐다 다시 켜면 pf를 다시 켭니다.",
+                    "Another program turned pf off, so range traffic is not going through the tunnel. Turn the connection off and on again to turn pf back on.",
+                ),
+            );
+        }
+        let (nat, rules) = match (self.read(PfShow::MainNat), self.read(PfShow::MainRules)) {
+            (Ok(nat), Ok(rules)) => (nat, rules),
+            (Err(r), _) | (_, Err(r)) => return r,
+        };
+        if !pf_rules::anchor_attached(&nat, &rules) {
+            return Response::error(
+                ErrorCode::AnchorDetached,
+                L10n::new(
+                    "다른 프로그램이 pf 규칙을 바꿔서 ssh-jumper 규칙이 적용되지 않습니다. pf를 쓰는 다른 VPN이나 방화벽 앱을 끈 뒤 연결을 다시 켜세요.",
+                    "Another program replaced the pf rules, so ssh-jumper's rules are not applied. Quit any other VPN or firewall app that uses pf, then turn the connection on again.",
+                ),
+            );
+        }
+        let anchor = match self.read(PfShow::AnchorNat) {
+            Ok(text) => text,
+            Err(r) => return r,
+        };
+        if pf_rules::rdr_count(&anchor) < self.installed_cidrs {
+            return Response::error(
+                ErrorCode::RulesMissing,
+                L10n::new(
+                    "ssh-jumper의 pf 규칙이 지워졌습니다. 연결을 껐다 다시 켜면 규칙을 다시 넣습니다.",
+                    "ssh-jumper's pf rules were removed. Turn the connection off and on again to put them back.",
+                ),
+            );
         }
         Response::ok()
     }
@@ -129,6 +214,7 @@ impl<B: PfBackend> Session<B> {
     /// anchor를 비우고 토큰을 반납하고 resolver 파일을 지운다.
     /// 하나가 실패해도 나머지는 시도하고, 첫 오류를 돌려준다.
     pub fn shutdown(&mut self) -> Result<(), L10n> {
+        self.installed_cidrs = 0;
         let flushed = self.backend.flush();
         let released = match self.token.take() {
             Some(token) => self.backend.release(token),

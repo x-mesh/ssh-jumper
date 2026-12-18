@@ -88,6 +88,11 @@ impl HelperClient {
         self.call(&Request::ClearResolvers).await.map(|_| ())
     }
 
+    /// 걸어 둔 규칙이 아직 동작하는지 묻는다. 충돌이면 `Rejected`에 사유 코드가 온다.
+    pub async fn check_pf(&self) -> Result<(), HelperError> {
+        self.call(&Request::CheckPf).await.map(|_| ())
+    }
+
     pub async fn natlook(
         &self,
         peer: SocketAddrV4,
