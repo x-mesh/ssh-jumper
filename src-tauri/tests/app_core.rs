@@ -75,6 +75,32 @@ fn save_and_reload_round_trip() {
 }
 
 #[test]
+fn onboarding_only_for_a_fresh_install() {
+    let root = temp_dir("onboard");
+    let c = core(&root);
+    assert!(c.should_onboard());
+
+    c.set_onboarding_done(true).unwrap();
+    assert!(!c.should_onboard(), "skipped or finished onboarding stays dismissed");
+    c.set_onboarding_done(false).unwrap();
+
+    c.save_profile(profile("a", "10.0.0.0/8")).unwrap();
+    assert!(!c.should_onboard(), "an existing user with profiles is not onboarded");
+
+    fs::write(root.join("config").join(PROFILES_FILE), "{ not json").unwrap();
+    assert!(!c.should_onboard(), "a corrupt profile file is not a fresh install");
+}
+
+#[test]
+fn onboarding_is_skipped_when_settings_are_unreadable() {
+    let root = temp_dir("onboard-settings");
+    let c = core(&root);
+    fs::create_dir_all(root.join("config")).unwrap();
+    fs::write(root.join("config").join(SETTINGS_FILE), "{ not json").unwrap();
+    assert!(!c.should_onboard());
+}
+
+#[test]
 fn invalid_profile_is_rejected_and_not_stored() {
     let root = temp_dir("invalid");
     let c = core(&root);

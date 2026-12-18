@@ -45,6 +45,8 @@ pub struct AppSettings {
     pub notify: bool,
     pub language: LanguagePref,
     pub auto_connect: AutoConnect,
+    /// 첫 실행 온보딩을 끝냈거나 건너뛰었으면 참. 그 뒤로는 시작할 때 온보딩을 띄우지 않는다.
+    pub onboarding_done: bool,
 }
 
 impl Default for AppSettings {
@@ -54,6 +56,7 @@ impl Default for AppSettings {
             notify: true,
             language: LanguagePref::System,
             auto_connect: AutoConnect::default(),
+            onboarding_done: false,
         }
     }
 }

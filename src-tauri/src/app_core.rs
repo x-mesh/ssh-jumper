@@ -362,6 +362,19 @@ impl AppCore {
         Ok(self.login_item_status(exe))
     }
 
+    /// 온보딩을 아직 안 했고 프로필 파일을 읽었는데 비어 있을 때만 참이다.
+    /// 프로필이 있는 기존 사용자나, 설정·프로필 파일을 읽지 못한 경우에는 띄우지 않는다.
+    pub fn should_onboard(&self) -> bool {
+        matches!(self.get_settings(), Ok(s) if !s.onboarding_done)
+            && matches!(self.list_profiles(), Ok(profiles) if profiles.is_empty())
+    }
+
+    pub fn set_onboarding_done(&self, done: bool) -> Result<(), AppError> {
+        let mut settings = self.get_settings()?;
+        settings.onboarding_done = done;
+        self.save_settings(&settings)
+    }
+
     pub fn list_profiles(&self) -> Result<Vec<Profile>, AppError> {
         let _guard = self
             .store_lock

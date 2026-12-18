@@ -159,3 +159,13 @@ pub async fn get_current_network(core: State<'_, AppCore>) -> Result<Option<Curr
         Err(e) => Err(user_message(&core, e)),
     }
 }
+
+#[tauri::command]
+pub fn should_onboard(core: State<'_, AppCore>) -> bool {
+    core.should_onboard()
+}
+
+#[tauri::command]
+pub fn set_onboarding_done(core: State<'_, AppCore>, done: bool) -> Result<(), String> {
+    core.set_onboarding_done(done).map_err(|e| user_message(&core, e))
+}

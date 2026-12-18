@@ -76,11 +76,19 @@ pub fn run() {
             commands::set_login_item,
             commands::get_language,
             commands::get_current_network,
+            commands::should_onboard,
+            commands::set_onboarding_done,
         ])
         .build(tauri::generate_context!())
         .expect("Tauri 앱 빌드에 실패했습니다");
 
     app.run(|app, event| {
+        // 창은 보이지 않게 시작하고 메뉴 막대에서 연다. 처음 설치한 사용자는 그걸 모르니 온보딩 창을 먼저 띄운다.
+        if let RunEvent::Ready = event
+            && app.state::<AppCore>().should_onboard()
+        {
+            tray::show_window(app);
+        }
         if let RunEvent::ExitRequested { code, api, .. } = event {
             let done = app.state::<ShutdownDone>();
             if !done.0.swap(true, Ordering::SeqCst) {

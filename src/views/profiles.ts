@@ -14,33 +14,20 @@ import {
   type Profile,
   type Status,
 } from "../api";
+import {
+  type Draft,
+  applyHostDefaults,
+  carriesNothing,
+  configArg,
+  needsAdmin,
+  newDraft,
+  parsePort,
+  toDraft,
+  toProfile,
+} from "../draft";
 import { MAX_DNS_DOMAINS, checkCidrs, dnsDomainError, dnsServerError, esc, icon, parseCidr, portError } from "../format";
 import { t } from "../i18n";
 import type { View } from "./status";
-
-interface DraftForward {
-  kind: ForwardKind;
-  bind: string;
-  listen: string;
-  destHost: string;
-  destPort: string;
-}
-
-interface Draft {
-  id: string;
-  name: string;
-  host: string;
-  user: string;
-  port: string;
-  identity: string;
-  configFile: string;
-  jump: string[];
-  cidrs: { cidr: string; enabled: boolean }[];
-  exclude: string[];
-  dnsServer: string;
-  dnsDomains: string[];
-  forwards: DraftForward[];
-}
 
 interface Message {
   kind: "error" | "warn";
@@ -48,86 +35,6 @@ interface Message {
 }
 
 const FORWARD_KINDS: ForwardKind[] = ["local", "remote", "dynamic"];
-
-function toDraft(p: Profile): Draft {
-  return {
-    id: p.id,
-    name: p.name,
-    host: p.ssh.host,
-    user: p.ssh.user,
-    port: String(p.ssh.port),
-    identity: p.ssh.identity_file ?? "",
-    configFile: p.ssh.config_file ?? DEFAULT_SSH_CONFIG,
-    jump: [...p.ssh.jump],
-    cidrs: p.cidrs.map((c) => ({ ...c })),
-    exclude: [...(p.exclude ?? [])],
-    dnsServer: p.dns?.server ?? "",
-    dnsDomains: [...(p.dns?.domains ?? [])],
-    forwards: p.forwards.map((f) => ({
-      kind: f.kind,
-      bind: f.bind_addr,
-      listen: String(f.listen_port),
-      destHost: f.dest_host ?? "",
-      destPort: f.dest_port === null ? "" : String(f.dest_port),
-    })),
-  };
-}
-
-const DEFAULT_SSH_CONFIG = "~/.ssh/config";
-
-/** 기본 경로는 null로 보낸다. 백엔드가 이때 ssh에 -F를 붙이지 않는다. */
-function configArg(value: string): string | null {
-  const v = value.trim();
-  return v === "" || v === DEFAULT_SSH_CONFIG ? null : v;
-}
-
-function newDraft(): Draft {
-  return {
-    id: crypto.randomUUID(),
-    name: "",
-    host: "",
-    user: "",
-    port: "22",
-    identity: "",
-    configFile: DEFAULT_SSH_CONFIG,
-    jump: [],
-    cidrs: [],
-    exclude: [],
-    dnsServer: "",
-    dnsDomains: [],
-    forwards: [],
-  };
-}
-
-function parsePort(text: string): number | null {
-  return text.trim() === "" ? null : Number(text.trim());
-}
-
-function toProfile(d: Draft): Profile {
-  const domains = d.dnsDomains.map((x) => x.trim()).filter((x) => x !== "");
-  return {
-    id: d.id,
-    name: d.name.trim(),
-    ssh: {
-      host: d.host.trim(),
-      user: d.user.trim(),
-      port: parsePort(d.port) ?? 0,
-      identity_file: d.identity.trim() === "" ? null : d.identity.trim(),
-      config_file: configArg(d.configFile),
-      jump: d.jump.map((j) => j.trim()).filter((j) => j !== ""),
-    },
-    cidrs: d.cidrs.map((c) => ({ cidr: c.cidr.trim(), enabled: c.enabled })),
-    exclude: d.exclude.map((c) => c.trim()).filter((c) => c !== ""),
-    dns: domains.length ? { server: d.dnsServer.trim(), domains } : null,
-    forwards: d.forwards.map((f) => ({
-      kind: f.kind,
-      bind_addr: f.bind.trim(),
-      listen_port: parsePort(f.listen) ?? 0,
-      dest_host: f.kind === "dynamic" ? null : f.destHost.trim(),
-      dest_port: f.kind === "dynamic" ? null : parsePort(f.destPort),
-    })),
-  };
-}
 
 /** 입력과 오류 문구. applyMessages는 오류 문구 바로 앞 형제를 입력으로 본다. */
 function cell(control: string, key: string): string {
@@ -155,15 +62,6 @@ export interface ProfilesOptions {
   newHost?: string;
   /** 저장한 새 프로필로 연결하러 간다. */
   onSaveAndConnect: (profileId: string) => void;
-}
-
-/** 대역이나 DNS를 쓰면 헬퍼가 관리자 권한으로 떠야 해서 연결할 때 암호를 묻는다. */
-function needsAdmin(d: Draft): boolean {
-  return d.cidrs.some((c) => c.enabled) || d.dnsDomains.some((x) => x.trim() !== "");
-}
-
-function carriesNothing(d: Draft): boolean {
-  return d.forwards.length === 0 && !d.cidrs.some((c) => c.enabled);
 }
 
 export function mountProfiles(
@@ -573,12 +471,7 @@ export function mountProfiles(
       .then((h) => {
         // 응답을 기다리는 동안 다른 프로필로 옮겼거나 호스트를 바꿨으면 버린다.
         if (draft !== target || !target || target.host.trim() !== alias) return;
-        // 별칭을 고르면 그 설정으로 덮어쓰고, 새 프로필의 ssh 기본값은 비어 있는 칸에만 넣는다.
-        const overwrite = alias !== "";
-        if (overwrite || target.user === "") target.user = h.user;
-        if (overwrite || target.port === "" || target.port === "22") target.port = String(h.port);
-        if (overwrite || target.identity === "") target.identity = h.identity_file ?? "";
-        if (overwrite || target.jump.length === 0) target.jump = [...h.jump];
+        applyHostDefaults(target, h, alias !== "");
         if (alias !== "") hostHint = t("profiles.hostFilled", { alias });
         renderEditor();
       })

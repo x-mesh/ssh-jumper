@@ -4,12 +4,15 @@ import {
   getStatus,
   getTraffic,
   type LogEntry,
+  setOnboardingDone,
+  shouldOnboard,
   type Status,
   type Traffic,
 } from "./api";
 import { esc, icon, latencyLabel, stateLabel, STATE_TAG } from "./format";
 import { loadLang, t, useNavigatorLang } from "./i18n";
 import { mountLogs } from "./views/logs";
+import { mountOnboarding } from "./views/onboarding";
 import { mountProfiles } from "./views/profiles";
 import { mountSettings } from "./views/settings";
 import { mountStatus, type View } from "./views/status";
@@ -117,9 +120,35 @@ function show(id: RouteId, force = false): void {
       current = mountLogs(viewRoot, () => logs);
       break;
     case "settings":
-      current = mountSettings(viewRoot, () => status, rebuildForLanguage);
+      current = mountSettings(viewRoot, () => status, rebuildForLanguage, showOnboarding);
       break;
   }
+}
+
+/**
+ * 온보딩은 셸 밖에서 창 전체를 쓴다. 끝내거나 건너뛰면 다시 띄우지 않게 기록하고 셸로 돌아간다.
+ * 기록에 실패해도 사용자를 붙잡지 않는다. 다음 실행에 온보딩이 한 번 더 나올 뿐이다.
+ */
+function showOnboarding(): void {
+  current = null;
+  currentId = null;
+  topState = undefined!;
+  app!.innerHTML = `<div class="sj-ob-page"></div>`;
+  const finish = (route: RouteId, intent: Intent | null) => {
+    void setOnboardingDone(true).catch(() => {});
+    pendingIntent = intent;
+    buildShell();
+    // hash를 바꿔도 hashchange가 나지 않게 해서 화면을 한 번만 마운트한다(일회성 요청이 거기서 쓰인다).
+    history.replaceState(null, "", `#${route}`);
+    show(route, true);
+    render();
+    void poll();
+  };
+  mountOnboarding(app!.querySelector<HTMLElement>(".sj-ob-page")!, {
+    onSaved: (profileId, connectNow) => finish("status", connectNow ? { kind: "connect", profileId } : null),
+    onSkip: () => finish("status", null),
+    onAdvanced: () => finish("profiles", { kind: "newProfile", host: "" }),
+  });
 }
 
 function topLatency(s: Status): string {
@@ -179,6 +208,7 @@ document.addEventListener("visibilitychange", () => {
 });
 
 window.addEventListener("hashchange", () => {
+  if (!topState) return;
   show(routeFromHash());
   render();
 });
@@ -200,9 +230,14 @@ async function start(): Promise<void> {
     useNavigatorLang();
     langError = t("top.langError", { error: errorText(e) });
   }
-  buildShell();
-  show(routeFromHash());
-  render();
+  // 읽지 못하면 온보딩 없이 평소 화면을 연다. 기존 사용자를 온보딩에 가두지 않는다.
+  const onboard = await shouldOnboard().catch(() => false);
+  if (onboard) showOnboarding();
+  else {
+    buildShell();
+    show(routeFromHash());
+    render();
+  }
   if (document.visibilityState === "visible") startPolling();
 }
 void start();

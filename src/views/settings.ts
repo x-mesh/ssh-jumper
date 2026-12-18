@@ -195,6 +195,7 @@ export function mountSettings(
   root: HTMLElement,
   getStatus: () => Status | null,
   onLanguageChange: () => void,
+  onOpenOnboarding: () => void,
 ): View {
   const retryOptions = Array.from({ length: MAX_RETRIES_LIMIT + 1 }, (_, n) =>
     `<option value="${n}">${n === 0 ? t("settings.retriesZero") : t("settings.retriesN", { n })}</option>`,
@@ -227,6 +228,10 @@ export function mountSettings(
             <div class="jk-setting">
               <div><b>${t("settings.notify")}</b><p>${t("settings.notifyHelp")}</p></div>
               <label class="jk-switch"><input type="checkbox" role="switch" id="se-notify" disabled> <span id="se-notify-label">${t("common.on")}</span></label>
+            </div>
+            <div class="jk-setting">
+              <div><b>${t("settings.onboarding")}</b><p>${t("settings.onboardingHelp")}</p></div>
+              <button type="button" class="jk-btn jk-btn-soft" id="se-onboarding">${t("settings.onboardingOpen")}</button>
             </div>
           </div>
         </section>
@@ -523,6 +528,8 @@ export function mountSettings(
 
   void loadMap();
   void loadNetwork();
+  root.querySelector<HTMLButtonElement>("#se-onboarding")!.addEventListener("click", onOpenOnboarding);
+
   void getSettings()
     .then((s) => {
       settings = s;
