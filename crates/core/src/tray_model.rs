@@ -43,6 +43,9 @@ pub const ID_ALL: &str = "all";
 pub const ID_SHOW: &str = "show";
 pub const ID_NEW_PROFILE: &str = "new-profile";
 pub const ID_QUIT: &str = "quit";
+pub const ID_VERSION: &str = "version";
+/// `make version`이 모든 매니페스트의 버전이 같은지 검사하므로 core 크레이트 버전이 곧 앱 버전이다.
+pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 const CIDR_PREFIX: &str = "cidr:";
 
 fn item(id: &str, label: &str, kind: ItemKind, checked: bool, enabled: bool) -> MenuItem {
@@ -186,6 +189,14 @@ pub fn build_with_latency(
         ItemKind::Action,
         false,
         true,
+    ));
+    items.push(separator());
+    items.push(item(
+        ID_VERSION,
+        &format!("ssh-jumper {APP_VERSION}"),
+        ItemKind::Info,
+        false,
+        false,
     ));
     items.push(item(
         ID_QUIT,

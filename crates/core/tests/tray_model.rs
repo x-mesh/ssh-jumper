@@ -237,3 +237,17 @@ fn pf_conflict_adds_a_short_warning_line_under_the_switch() {
     let en = build_with_latency(&State::Connected, Latency::Pending, true, std::slice::from_ref(&p), Some("p1"), Lang::En);
     assert_eq!(find(&en, "pf-warning").label, "pf conflict: range traffic is not tunneled");
 }
+
+#[test]
+fn version_line_sits_right_above_quit_and_does_nothing() {
+    let items = build(&State::Disconnected, &[], None, Lang::En);
+    let n = items.len();
+    assert_eq!(items[n - 1].id, "quit");
+    assert_eq!(items[n - 2].id, "version");
+    assert_eq!(items[n - 2].label, format!("ssh-jumper {}", env!("CARGO_PKG_VERSION")));
+    assert_eq!(items[n - 2].kind, ItemKind::Info);
+    assert!(!items[n - 2].enabled);
+    assert_eq!(items[n - 3].kind, ItemKind::Separator);
+    assert_eq!(parse_id("version"), None);
+}
+
