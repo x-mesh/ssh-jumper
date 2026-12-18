@@ -4,6 +4,27 @@
 
 ssh-jumper는 SSH를 통해 사설망 서비스에 접속하는 macOS 메뉴 막대 앱입니다. 로컬 포트 하나를 포워딩하거나 지정한 IPv4 대역의 TCP 트래픽을 SSH 호스트를 통해 보낼 수 있습니다. 프로필마다 경유 호스트, 제외 대역, DNS를 따로 설정할 수 있습니다.
 
+<table>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/ko-onboarding.png" alt="시작 안내: SSH 호스트를 고르고 대역 전체나 서비스 하나를 정합니다"></td>
+    <td width="50%"><img src="docs/screenshots/ko-status.png" alt="연결된 상태 화면과 터널 지연 시간"></td>
+  </tr>
+  <tr>
+    <td align="center">시작 안내</td>
+    <td align="center">상태</td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/ko-settings.png" alt="프로필마다 거치는 호스트와 접근 범위를 보여 주는 경로 지도"></td>
+    <td width="50%"><img src="docs/screenshots/ko-traffic.png" alt="대역별, IP별 트래픽"></td>
+  </tr>
+  <tr>
+    <td align="center">경로 지도</td>
+    <td align="center">트래픽</td>
+  </tr>
+</table>
+
+화면의 호스트와 트래픽은 예시 값입니다.
+
 ## 설치하기
 
 Homebrew로 설치합니다.

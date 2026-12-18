@@ -4,6 +4,27 @@ English · [한국어](README.ko.md)
 
 ssh-jumper is a macOS menu bar app for reaching private services over SSH. Forward a single local port or send TCP traffic for selected IPv4 ranges through an SSH host. Each profile can use its own jump hosts, excluded ranges, and DNS settings.
 
+<table>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/en-onboarding.png" alt="First-run guide: pick an SSH host, then a whole private range or one service"></td>
+    <td width="50%"><img src="docs/screenshots/en-status.png" alt="Status screen while connected, with tunnel latency"></td>
+  </tr>
+  <tr>
+    <td align="center">First-run guide</td>
+    <td align="center">Status</td>
+  </tr>
+  <tr>
+    <td width="50%"><img src="docs/screenshots/en-settings.png" alt="Route map showing each profile's hosts and what it reaches"></td>
+    <td width="50%"><img src="docs/screenshots/en-traffic.png" alt="Traffic per range and per IP"></td>
+  </tr>
+  <tr>
+    <td align="center">Route map</td>
+    <td align="center">Traffic</td>
+  </tr>
+</table>
+
+The screenshots use example hosts and sample traffic.
+
 ## Install
 
 Install with Homebrew:
