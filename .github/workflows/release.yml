@@ -1,0 +1,114 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            arch: arm64
+          - runner: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Verify tag version
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="$(scripts/version.sh)"
+          test "${GITHUB_REF_NAME}" = "v${VERSION}"
+
+      - name: Install npm dependencies
+        run: make deps
+
+      # tauri::generate_context! embeds dist/, so the frontend must exist before cargo test compiles the app crate.
+      - name: Build frontend
+        run: npm run build
+
+      - name: Test Rust workspace
+        run: make test
+
+      - name: Build app bundle
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: make package
+
+      - name: Upload package
+        uses: actions/upload-artifact@v7
+        with:
+          name: ssh-jumper-${{ matrix.arch }}
+          path: target/package/ssh-jumper-macos-*.zip
+          if-no-files-found: error
+
+  publish:
+    needs: package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v8
+        with:
+          path: target/package
+          merge-multiple: true
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+              --clobber target/package/ssh-jumper-macos-*.zip
+          else
+            gh release create "$GITHUB_REF_NAME" \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "ssh-jumper ${GITHUB_REF_NAME#v}" \
+              --generate-notes \
+              target/package/ssh-jumper-macos-*.zip
+          fi
+
+      - name: Generate Homebrew cask
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${GITHUB_REF_NAME#v}"
+          ./scripts/update-homebrew-cask.sh \
+            "$VERSION" \
+            "target/package/ssh-jumper-macos-$VERSION-arm64.zip" \
+            "target/package/ssh-jumper-macos-$VERSION-x86_64.zip" \
+            "target/package/ssh-jumper.rb"
+
+      - name: Update x-mesh Homebrew tap
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -n "$TAP_TOKEN"
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/x-mesh/homebrew-tap.git" tap
+          install -m 644 target/package/ssh-jumper.rb tap/Casks/ssh-jumper.rb
+          git -C tap add Casks/ssh-jumper.rb
+          if git -C tap diff --cached --quiet; then
+            echo "Homebrew cask is already current"
+            exit 0
+          fi
+          git -C tap -c user.name="ssh-jumper release bot" \
+            -c user.email="noreply@x-mesh.dev" \
+            commit -m "ssh-jumper ${GITHUB_REF_NAME#v}"
+          git -C tap push origin main

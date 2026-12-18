@@ -3,7 +3,7 @@ APP_BUNDLE  := target/release/bundle/macos/$(APP_NAME).app
 INSTALL_DIR ?= /Applications
 
 .DEFAULT_GOAL := help
-.PHONY: help deps dev build build-debug install uninstall run test lint check clean
+.PHONY: help deps dev build build-debug package version bump install uninstall run test lint check clean
 
 help: ## 이 목록 보기
 	@awk 'BEGIN {FS = ":.*## "} /^[a-z-]+:.*## / {printf "  make %-12s %s\n", $$1, $$2}' $(MAKEFILE_LIST)
@@ -20,6 +20,16 @@ dev: node_modules ## 개발 실행 (디버그 빌드, 코드 바꾸면 다시 �
 build: node_modules ## 릴리스 .app 빌드 (헬퍼 포함, 미서명)
 	npm run tauri build -- --bundles app
 	@echo "빌드 결과: $(APP_BUNDLE)"
+
+package: node_modules ## 릴리스 .app을 아키텍처별 zip으로 묶기 (target/package/, brew 배포용)
+	scripts/package-app.sh
+
+version: ## 모든 매니페스트의 버전이 같은지 확인하고 출력
+	@scripts/version.sh
+
+bump: ## 모든 매니페스트와 lock 파일의 버전 올리기 (make bump VERSION=X.Y.Z)
+	@test -n "$(VERSION)" || { echo "사용법: make bump VERSION=X.Y.Z"; exit 2; }
+	scripts/bump-version.sh $(VERSION)
 
 build-debug: node_modules ## 디버그 .app 빌드
 	npm run tauri build -- --debug --bundles app
