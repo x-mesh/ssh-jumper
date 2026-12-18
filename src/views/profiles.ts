@@ -200,6 +200,12 @@ export function mountProfiles(
   };
 
   const renderEditor = () => {
+    const restore = keepFocus(editor);
+    drawEditor();
+    restore();
+  };
+
+  const drawEditor = () => {
     if (!draft) {
       editor.innerHTML = `<div class="sj-view-body"><div class="jk-empty"><p>${t("profiles.empty")}</p></div></div>`;
       return;
@@ -685,4 +691,30 @@ export function mountProfiles(
   };
 
   return { update: renderList };
+}
+
+/**
+ * Async replies redraw the editor with innerHTML, which would drop the field the
+ * user is typing in and jump the scroll back to the top.
+ */
+function keepFocus(container: HTMLElement): () => void {
+  const scroller = () => container.querySelector<HTMLElement>(".sj-view-body");
+  const scrollTop = scroller()?.scrollTop ?? 0;
+  const active = document.activeElement;
+  const id = active instanceof HTMLElement && container.contains(active) ? active.id : "";
+  const range =
+    active instanceof HTMLInputElement && typeof active.selectionStart === "number"
+      ? { start: active.selectionStart, end: active.selectionEnd ?? active.selectionStart }
+      : null;
+  return () => {
+    const body = scroller();
+    if (body) body.scrollTop = scrollTop;
+    if (!id) return;
+    const next = document.getElementById(id);
+    if (!(next instanceof HTMLElement) || !container.contains(next)) return;
+    next.focus({ preventScroll: true });
+    if (range && next instanceof HTMLInputElement && typeof next.selectionStart === "number") {
+      next.setSelectionRange(range.start, range.end);
+    }
+  };
 }
