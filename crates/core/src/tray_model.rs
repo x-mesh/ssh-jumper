@@ -31,6 +31,7 @@ pub enum Command {
     ToggleAll,
     ToggleCidr(String),
     ShowWindow,
+    NewProfile,
     Quit,
 }
 
@@ -39,6 +40,7 @@ pub const ID_CONNECT: &str = "connect";
 pub const ID_DISCONNECT: &str = "disconnect";
 pub const ID_ALL: &str = "all";
 pub const ID_SHOW: &str = "show";
+pub const ID_NEW_PROFILE: &str = "new-profile";
 pub const ID_QUIT: &str = "quit";
 const CIDR_PREFIX: &str = "cidr:";
 
@@ -156,6 +158,13 @@ pub fn build_with_latency(
 
     items.push(separator());
     items.push(item(
+        ID_NEW_PROFILE,
+        L10n::new("프로필 만들기…", "New Profile…").get(lang),
+        ItemKind::Action,
+        false,
+        true,
+    ));
+    items.push(item(
         ID_SHOW,
         L10n::new("설정…", "Settings…").get(lang),
         ItemKind::Action,
@@ -189,6 +198,7 @@ pub fn parse_id(id: &str) -> Option<Command> {
         ID_DISCONNECT => Some(Command::Disconnect),
         ID_ALL => Some(Command::ToggleAll),
         ID_SHOW => Some(Command::ShowWindow),
+        ID_NEW_PROFILE => Some(Command::NewProfile),
         ID_QUIT => Some(Command::Quit),
         _ => id
             .strip_prefix(CIDR_PREFIX)

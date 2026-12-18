@@ -8,7 +8,7 @@ use ssh_jumper_core::state::State;
 use ssh_jumper_core::tray_model::{self, Command, ItemKind, MenuItem as ModelItem};
 use tauri::image::Image;
 use tauri::tray::{TrayIcon, TrayIconBuilder};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 use tauri_plugin_notification::NotificationExt;
 
 use crate::app_core::{AppCore, AppError};
@@ -16,6 +16,8 @@ use crate::tray_menu;
 
 const TRAY_ID: &str = "main";
 const MAIN_WINDOW: &str = "main";
+/// 프런트엔드 `src/main.ts`가 같은 이름으로 듣는다.
+const EVENT_NEW_PROFILE: &str = "tray:new-profile";
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
 
 pub struct TrayState {
@@ -237,6 +239,12 @@ fn handle_command(app: AppHandle, command: Command) {
 async fn run_command(app: &AppHandle, core: &AppCore, command: Command) -> Result<(), AppError> {
     match command {
         Command::ShowWindow => show_window(app),
+        Command::NewProfile => {
+            show_window(app);
+            if let Err(e) = app.emit_to(MAIN_WINDOW, EVENT_NEW_PROFILE, ()) {
+                core.report_error(&format!("새 프로필 화면을 열지 못했습니다: {e}"));
+            }
+        }
         Command::Quit => app.exit(0),
         Command::Disconnect => core.disconnect().await,
         Command::Connect => {

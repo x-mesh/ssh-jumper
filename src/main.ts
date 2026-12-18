@@ -9,6 +9,7 @@ import {
   type Status,
   type Traffic,
 } from "./api";
+import { listen } from "@tauri-apps/api/event";
 import { esc, icon, latencyLabel, stateLabel, STATE_TAG } from "./format";
 import { loadLang, t, useNavigatorLang } from "./i18n";
 import { mountLogs } from "./views/logs";
@@ -240,4 +241,10 @@ async function start(): Promise<void> {
   }
   if (document.visibilityState === "visible") startPolling();
 }
+// 메뉴 막대의 "프로필 만들기…". 온보딩 중이면 온보딩이 이미 프로필을 만드는 화면이라 그대로 둔다.
+void listen("tray:new-profile", () => {
+  if (!topState) return;
+  navigate("profiles", { kind: "newProfile", host: "" });
+});
+
 void start();

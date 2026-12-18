@@ -53,6 +53,8 @@ fn full_menu_when_disconnected() {
     assert!(!find(&items, "cidr:172.16.0.0/12").checked);
     assert_eq!(find(&items, "show").kind, ItemKind::Action);
     assert_eq!(find(&items, "show").label, "설정…");
+    assert_eq!(find(&items, "new-profile").kind, ItemKind::Action);
+    assert_eq!(find(&items, "new-profile").label, "프로필 만들기…");
     assert_eq!(items.last().unwrap().id, "quit");
     assert!(items.iter().any(|i| i.kind == ItemKind::Separator));
 }
@@ -103,6 +105,8 @@ fn no_profiles() {
     assert!(!find(&items, "all").checked);
     assert!(items.iter().all(|i| !i.id.starts_with("cidr:")));
     assert!(find(&items, "quit").enabled);
+    // 프로필이 없을 때 메뉴에서 바로 만들 수 있어야 한다.
+    assert!(find(&items, "new-profile").enabled);
 }
 
 #[test]
@@ -121,6 +125,7 @@ fn parse_ids() {
     assert_eq!(parse_id("disconnect"), Some(Command::Disconnect));
     assert_eq!(parse_id("all"), Some(Command::ToggleAll));
     assert_eq!(parse_id("show"), Some(Command::ShowWindow));
+    assert_eq!(parse_id("new-profile"), Some(Command::NewProfile));
     assert_eq!(parse_id("quit"), Some(Command::Quit));
     assert_eq!(
         parse_id("cidr:10.0.0.0/8"),
@@ -164,6 +169,7 @@ fn english_menu_labels_and_status_words() {
     assert!(off.iter().any(|i| i.label == "Ranges for next connection"));
     assert!(off.iter().any(|i| i.label == "All ranges"));
     assert_eq!(find(&off, "show").label, "Settings…");
+    assert_eq!(find(&off, "new-profile").label, "New Profile…");
     assert_eq!(find(&off, "quit").label, "Quit");
 
     let words = [
