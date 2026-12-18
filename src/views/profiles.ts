@@ -9,6 +9,7 @@ import {
   setAllEnabled,
   setCidrEnabled,
   suggestRoutes,
+  testConnection,
   type ForwardKind,
   type RouteCandidate,
   type Profile,
@@ -26,6 +27,7 @@ import {
   toProfile,
 } from "../draft";
 import { MAX_DNS_DOMAINS, checkCidrs, dnsDomainError, dnsServerError, esc, icon, parseCidr, portError } from "../format";
+import { type ConnTest, connTestHtml, sshSettings } from "../conntest";
 import { t } from "../i18n";
 import type { View } from "./status";
 
@@ -35,6 +37,7 @@ interface Message {
 }
 
 const FORWARD_KINDS: ForwardKind[] = ["local", "remote", "dynamic"];
+const SSH_KEYS = new Set(["host", "user", "port", "identity", "configFile", "jump"]);
 
 /** 입력과 오류 문구. applyMessages는 오류 문구 바로 앞 형제를 입력으로 본다. */
 function cell(control: string, key: string): string {
@@ -108,6 +111,8 @@ export function mountProfiles(
     | { kind: "done"; items: RouteCandidate[] };
   let routeFind: RouteFind = { kind: "idle" };
   let routeSeq = 0;
+  let connTest: ConnTest = { kind: "idle" };
+  let connSeq = 0;
 
   const showLoadError = (text: string) => {
     loadError.innerHTML = text
@@ -295,7 +300,9 @@ export function mountProfiles(
       <form id="pf-form" style="display:grid;grid-template-rows:minmax(0,1fr) auto;min-height:0" novalidate>
         <div class="sj-view-body">
           <section class="sj-sec">
-            <div class="sj-sec-head"><h3>${t("profiles.sshSection")}</h3>${hostHint ? `<span class="jk-hint" role="status">${esc(hostHint)}</span>` : ""}</div>
+            <div class="sj-sec-head"><h3>${t("profiles.sshSection")}</h3>
+              <div class="sj-sec-tools">${hostHint ? `<span class="jk-hint" role="status">${esc(hostHint)}</span>` : ""}<button type="button" class="jk-btn" id="pf-test-conn" data-act="test-conn" aria-disabled="${connTest.kind === "running"}">${icon("pulse")} ${t("conn.test")}</button></div></div>
+            <div class="sj-conn" id="pf-conn" role="status">${connTestHtml(connTest)}</div>
             <div class="sj-group">
               ${row(t("profiles.rowName"), "pf-name", cell(input("pf-name", 'data-k="name"', d.name), "name"))}
               ${row(t("profiles.rowConfig"), "pf-config", cell(input("pf-config", 'data-k="configFile"', d.configFile, 'autocomplete="off"', "sj-mono"), "configFile"), t("profiles.rowConfigHelp"))}
@@ -394,6 +401,42 @@ export function mountProfiles(
     }
   }
 
+  const showConnTest = () => {
+    const box = editor.querySelector<HTMLElement>("#pf-conn");
+    if (box) box.innerHTML = connTestHtml(connTest);
+    editor.querySelector("#pf-test-conn")?.setAttribute("aria-disabled", String(connTest.kind === "running"));
+  };
+
+  const resetConnTest = () => {
+    if (connTest.kind === "idle") return;
+    connTest = { kind: "idle" };
+    connSeq++;
+    showConnTest();
+  };
+
+  const runConnTest = async () => {
+    if (!draft || connTest.kind === "running") return;
+    const blocked = draft.host.trim() === "" ? t("profiles.findRoutesNeedHost") : portError(parsePort(draft.port));
+    if (blocked) {
+      connTest = { kind: "error", text: blocked };
+      showConnTest();
+      return;
+    }
+    const seq = ++connSeq;
+    const host = draft.host.trim();
+    connTest = { kind: "running", host };
+    showConnTest();
+    try {
+      await testConnection(toProfile(draft).ssh);
+      if (seq !== connSeq) return;
+      connTest = { kind: "ok", host };
+    } catch (e) {
+      if (seq !== connSeq) return;
+      connTest = { kind: "error", text: errorText(e) };
+    }
+    showConnTest();
+  };
+
   const findRoutes = async () => {
     if (!draft) return;
     if (draft.host.trim() === "") {
@@ -425,6 +468,8 @@ export function mountProfiles(
     hostHint = "";
     routeFind = { kind: "idle" };
     routeSeq++;
+    connTest = { kind: "idle" };
+    connSeq++;
     savedCidrs = new Set(p ? p.cidrs.map((c) => c.cidr) : []);
     isNew = false;
     submitted = false;
@@ -477,7 +522,9 @@ export function mountProfiles(
       .then((h) => {
         // 응답을 기다리는 동안 다른 프로필로 옮겼거나 호스트를 바꿨으면 버린다.
         if (draft !== target || !target || target.host.trim() !== alias) return;
+        const before = sshSettings(target);
         applyHostDefaults(target, h, alias !== "");
+        if (sshSettings(target) !== before) resetConnTest();
         if (alias !== "") hostHint = t("profiles.hostFilled", { alias });
         renderEditor();
       })
@@ -521,6 +568,7 @@ export function mountProfiles(
     const i = Number(el.dataset.i);
     saveOk = false;
     confirmEmptyConnect = false;
+    if (k && SSH_KEYS.has(k)) resetConnTest();
     switch (k) {
       case "name": case "host": case "user": case "port": case "identity": case "configFile":
         draft[k] = el.value;
@@ -599,8 +647,8 @@ export function mountProfiles(
     saveOk = false;
     confirmEmptyConnect = false;
     switch (act) {
-      case "add-jump": draft.jump.push(""); renderEditor(); editor.querySelector<HTMLInputElement>(`#pf-jump-${draft.jump.length - 1}`)?.focus(); return;
-      case "del-jump": draft.jump.splice(i, 1); break;
+      case "add-jump": resetConnTest(); draft.jump.push(""); renderEditor(); editor.querySelector<HTMLInputElement>(`#pf-jump-${draft.jump.length - 1}`)?.focus(); return;
+      case "del-jump": resetConnTest(); draft.jump.splice(i, 1); break;
       case "add-cidr": draft.cidrs.push({ cidr: "", enabled: true }); renderEditor(); editor.querySelector<HTMLInputElement>(`#pf-cidr-${draft.cidrs.length - 1}`)?.focus(); return;
       case "del-cidr": draft.cidrs.splice(i, 1); break;
       case "add-exclude": draft.exclude.push(""); renderEditor(); editor.querySelector<HTMLInputElement>(`#pf-exclude-${draft.exclude.length - 1}`)?.focus(); return;
@@ -614,6 +662,7 @@ export function mountProfiles(
         return;
       case "del-fwd": draft.forwards.splice(i, 1); break;
       case "find-routes": void findRoutes(); return;
+      case "test-conn": void runConnTest(); return;
       case "routes-close": routeFind = { kind: "idle" }; routeSeq++; renderEditor(); return;
       case "route-add": {
         if (routeFind.kind !== "done") return;

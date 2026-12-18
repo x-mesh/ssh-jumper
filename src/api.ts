@@ -115,6 +115,7 @@ export interface RouteCandidate {
 }
 
 export const suggestRoutes = (ssh: SshConfig) => invoke<RouteCandidate[]>("suggest_routes", { ssh });
+export const testConnection = (ssh: SshConfig) => invoke<null>("test_connection", { ssh });
 export const listIdentityFiles = () => invoke<string[]>("list_identity_files");
 export const resolveSshHost = (alias: string, configFile: string | null) =>
   invoke<HostDefaults>("resolve_ssh_host", { alias, configFile });

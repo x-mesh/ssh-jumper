@@ -7,6 +7,7 @@ use std::time::Duration;
 use ssh_jumper_core::i18n::L10n;
 use ssh_jumper_core::logbuf::Level;
 use ssh_jumper_core::ssh_args::{self, SshDump};
+use ssh_jumper_core::ssh_hint::failure_hint;
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::process::{Child, ChildStderr, Command};
@@ -223,8 +224,11 @@ pub async fn run_remote(ssh_path: &Path, args: &[String], timeout: Duration) -> 
     }
     let stderr = String::from_utf8_lossy(&output.stderr);
     let detail = stderr.lines().rev().find(|l| !l.trim().is_empty()).unwrap_or("").trim();
-    Err(L10n::new(
-        format!("ssh가 실패했습니다({}): {detail}", output.status),
-        format!("ssh failed ({}): {detail}", output.status),
-    ))
+    Err(match failure_hint(detail) {
+        Some(hint) => L10n::new(format!("{} (ssh: {detail})", hint.ko), format!("{} (ssh: {detail})", hint.en)),
+        None => L10n::new(
+            format!("ssh가 실패했습니다({}): {detail}", output.status),
+            format!("ssh failed ({}): {detail}", output.status),
+        ),
+    })
 }

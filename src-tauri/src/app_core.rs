@@ -25,6 +25,7 @@ use crate::session::{Engine, SSH_PATH, SessionEngine};
 
 /// 경유 호스트를 여럿 거치는 접속도 끝날 만큼 넉넉하게 둔다.
 const REMOTE_TIMEOUT: Duration = Duration::from_secs(25);
+const CONNECTION_TEST_COMMAND: &str = "true";
 
 pub const PROFILES_FILE: &str = "profiles.json";
 pub const MAX_INCLUDE_DEPTH: usize = 8;
@@ -60,6 +61,8 @@ pub enum AppError {
     SshConfig(L10n),
     #[error("서버의 경로 표를 읽지 못했습니다: {0}")]
     RemoteRoutes(L10n),
+    #[error("연결 테스트에 실패했습니다: {0}")]
+    ConnectionTest(L10n),
     #[error("{path}를 읽을 수 없습니다. 파일을 고치거나 지운 뒤 다시 시도하세요: {message}")]
     CorruptSettings { path: PathBuf, message: L10n },
     #[error("설정이 올바르지 않습니다: {0}")]
@@ -103,6 +106,8 @@ impl Localize for AppError {
                 L10n::new("서버의 경로 표를 읽지 못했습니다", "Could not read the server's routing table"),
                 e,
             ),
+            // 연결 테스트 버튼 바로 아래에 보이는 문구라 "실패했습니다" 접두 없이 원인부터 보여준다.
+            AppError::ConnectionTest(e) => e.clone(),
             AppError::CorruptSettings { path, message } => L10n::caused_by(
                 L10n::new(
                     format!("{}를 읽을 수 없습니다. 파일을 고치거나 지운 뒤 다시 시도하세요", path.display()),
@@ -773,6 +778,25 @@ impl AppCore {
             .await
             .map_err(AppError::RemoteRoutes)?;
         Ok(routes::parse_routes(&out))
+    }
+
+    /// 터널은 열지 않고 접속과 인증만 확인한다. 실제 연결과 같은 BatchMode 옵션을 써서,
+    /// 여기서 통과하면 연결할 때 암호·호스트 키 질문으로 막히지 않는다.
+    pub async fn test_connection(&self, ssh: &SshConfig) -> Result<(), AppError> {
+        let mut ssh = ssh.clone();
+        ssh.config_file = self.config_path(ssh.config_file.as_deref());
+        let args = ssh_args::remote_command_args(&ssh, CONNECTION_TEST_COMMAND)
+            .map_err(|e| AppError::ConnectionTest(e.localize()))?;
+        match ssh_jumper_engine::ssh::run_remote(Path::new(SSH_PATH), &args, REMOTE_TIMEOUT).await {
+            Ok(_) => {
+                self.log.push(Level::Info, SOURCE, &format!("연결 테스트 성공: {}", ssh.host));
+                Ok(())
+            }
+            Err(e) => {
+                self.warn(&format!("연결 테스트 실패: {}: {}", ssh.host, e.ko));
+                Err(AppError::ConnectionTest(e))
+            }
+        }
     }
 
     /// `~/.ssh`에서 같은 이름의 `.pub`이 있는 파일을 키 파일 후보로 돌려준다.

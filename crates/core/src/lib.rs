@@ -18,5 +18,6 @@ pub mod settings;
 pub mod socks5;
 pub mod ssh_args;
 pub mod ssh_config;
+pub mod ssh_hint;
 pub mod state;
 pub mod tray_model;

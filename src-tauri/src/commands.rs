@@ -59,6 +59,11 @@ pub async fn suggest_routes(
 }
 
 #[tauri::command]
+pub async fn test_connection(core: State<'_, AppCore>, ssh: SshConfig) -> Result<(), String> {
+    core.test_connection(&ssh).await.map_err(|e| user_message(&core, e))
+}
+
+#[tauri::command]
 pub fn get_logs(core: State<'_, AppCore>, since_seq: u64) -> Vec<LogEntry> {
     core.get_logs(since_seq)
 }

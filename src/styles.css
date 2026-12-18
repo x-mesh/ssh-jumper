@@ -88,6 +88,19 @@ select.sj-in {
   align-items: center;
   gap: var(--jk-space-1-5);
 }
+.sj-conn:empty {
+  display: none;
+}
+.sj-conn p {
+  margin: 0;
+}
+.sj-conn-ok {
+  display: flex;
+  align-items: center;
+  gap: var(--jk-space-1);
+  color: var(--jk-green-text);
+  font-size: 12.5px;
+}
 .sj-group {
   border: 1px solid var(--jk-line);
   border-radius: var(--jk-radius-l);
@@ -485,6 +498,11 @@ td.sj-wrap {
 .sj-ob-hint {
   min-height: 1.5em;
   margin: 0;
+}
+.sj-ob-test {
+  display: grid;
+  justify-items: start;
+  gap: var(--jk-space-1-5);
 }
 .sj-ob-foot {
   display: flex;

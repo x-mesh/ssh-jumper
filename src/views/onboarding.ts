@@ -1,4 +1,5 @@
-import { errorText, listSshHosts, resolveSshHost, saveProfile } from "../api";
+import { errorText, listSshHosts, resolveSshHost, saveProfile, testConnection } from "../api";
+import { type ConnTest, connTestHtml, sshSettings } from "../conntest";
 import { type Draft, applyHostDefaults, needsAdmin, newDraft, parsePort, toProfile } from "../draft";
 import { checkCidrs, esc, icon, portError } from "../format";
 import { t } from "../i18n";
@@ -32,6 +33,8 @@ export function mountOnboarding(root: HTMLElement, options: OnboardingOptions): 
   let hostHint = "";
   let saving = false;
   let saveError = "";
+  let connTest: ConnTest = { kind: "idle" };
+  let connSeq = 0;
 
   const errors = (): Map<string, string> => {
     const out = new Map<string, string>();
@@ -101,7 +104,11 @@ export function mountOnboarding(root: HTMLElement, options: OnboardingOptions): 
         ${field("port", t("profiles.rowPort"), draft.port, 'inputmode="numeric"', "sj-mono")}
       </div>
       <datalist id="ob-hosts">${hosts.map((h) => `<option value="${esc(h)}"></option>`).join("")}</datalist>
-      <p class="jk-hint sj-ob-hint" role="status" id="ob-host-hint">${esc(hostHint)}</p>`;
+      <p class="jk-hint sj-ob-hint" role="status" id="ob-host-hint">${esc(hostHint)}</p>
+      <div class="sj-ob-test">
+        <button type="button" class="jk-btn jk-btn-soft" id="ob-test-conn" data-act="test-conn" aria-disabled="${connTest.kind === "running"}">${icon("pulse")} ${t("conn.test")}</button>
+        <div class="sj-conn" id="ob-conn" role="status">${connTestHtml(connTest)}</div>
+      </div>`;
   };
 
   const stepTarget = () => `
@@ -271,7 +278,45 @@ export function mountOnboarding(root: HTMLElement, options: OnboardingOptions): 
     updateMap();
   };
 
+  const showConnTest = () => {
+    const box = root.querySelector<HTMLElement>("#ob-conn");
+    if (box) box.innerHTML = connTestHtml(connTest);
+    root.querySelector("#ob-test-conn")?.setAttribute("aria-disabled", String(connTest.kind === "running"));
+  };
+
+  const resetConnTest = () => {
+    if (connTest.kind === "idle") return;
+    connTest = { kind: "idle" };
+    connSeq++;
+    showConnTest();
+  };
+
+  /** 다음 단계로 가는 데 필요하지 않다. 결과는 참고용이라 실패해도 단계를 막지 않는다. */
+  const runConnTest = async () => {
+    if (connTest.kind === "running") return;
+    const blocked = draft.host.trim() === "" ? t("profiles.findRoutesNeedHost") : portError(parsePort(draft.port));
+    if (blocked) {
+      connTest = { kind: "error", text: blocked };
+      showConnTest();
+      return;
+    }
+    const seq = ++connSeq;
+    const host = draft.host.trim();
+    connTest = { kind: "running", host };
+    showConnTest();
+    try {
+      await testConnection(toProfile(draft).ssh);
+      if (seq !== connSeq) return;
+      connTest = { kind: "ok", host };
+    } catch (e) {
+      if (seq !== connSeq) return;
+      connTest = { kind: "error", text: errorText(e) };
+    }
+    showConnTest();
+  };
+
   const pickHost = (alias: string) => {
+    resetConnTest();
     draft.host = alias;
     if (draft.name === "" || hosts.includes(draft.name)) draft.name = alias;
     hostHint = "";
@@ -281,7 +326,9 @@ export function mountOnboarding(root: HTMLElement, options: OnboardingOptions): 
       .then((h) => {
         // 응답을 기다리는 동안 다른 호스트를 골랐으면 버린다.
         if (draft.host !== alias) return;
+        const before = sshSettings(draft);
         applyHostDefaults(draft, h, true);
+        if (sshSettings(draft) !== before) resetConnTest();
         hostHint = h.jump.length
           ? t("onboard.hostFilledVia", { alias, jump: h.jump.join(" → ") })
           : t("profiles.hostFilled", { alias });
@@ -302,9 +349,9 @@ export function mountOnboarding(root: HTMLElement, options: OnboardingOptions): 
   root.addEventListener("input", (ev) => {
     const el = ev.target as HTMLInputElement;
     switch (el.dataset.k) {
-      case "host": draft.host = el.value; break;
-      case "user": draft.user = el.value; break;
-      case "port": draft.port = el.value; break;
+      case "host": draft.host = el.value; resetConnTest(); break;
+      case "user": draft.user = el.value; resetConnTest(); break;
+      case "port": draft.port = el.value; resetConnTest(); break;
       case "listen": listen = el.value; break;
       case "destHost": destHost = el.value; break;
       case "destPort": destPort = el.value; break;
@@ -339,6 +386,8 @@ export function mountOnboarding(root: HTMLElement, options: OnboardingOptions): 
       saveError = "";
       render();
       focusFirst();
+    } else if (btn.dataset.act === "test-conn") {
+      void runConnTest();
     } else if (btn.dataset.act === "advanced") {
       options.onAdvanced();
     } else if (btn.dataset.act === "skip") {

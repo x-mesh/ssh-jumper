@@ -61,6 +61,7 @@ pub fn run() {
             commands::list_ssh_hosts,
             commands::resolve_ssh_host,
             commands::suggest_routes,
+            commands::test_connection,
             commands::list_identity_files,
             commands::get_logs,
             commands::connect,

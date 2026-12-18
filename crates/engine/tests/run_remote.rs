@@ -26,8 +26,34 @@ async fn failure_carries_last_stderr_line() {
     )
     .await
     .unwrap_err();
-    assert!(err.ko.contains("Permission denied (publickey)."), "{}", err.ko);
-    assert!(err.en.contains("ssh failed"), "{}", err.en);
+    assert!(err.ko.contains("(ssh: Permission denied (publickey).)"), "{}", err.ko);
+    assert!(err.en.starts_with("Key authentication failed"), "{}", err.en);
+}
+
+#[tokio::test]
+async fn unknown_failure_keeps_the_exit_status() {
+    let err = run_remote(
+        Path::new(SH),
+        &sh("echo 'kex_exchange_identification: Connection closed by remote host' >&2; exit 255"),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.en.starts_with("ssh failed"), "{}", err.en);
+    assert!(err.en.contains("Connection closed by remote host"), "{}", err.en);
+}
+
+#[tokio::test]
+async fn failure_adds_a_fix_hint_for_known_errors() {
+    let err = run_remote(
+        Path::new(SH),
+        &sh("echo 'Host key verification failed.' >&2; exit 255"),
+        Duration::from_secs(5),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.ko.contains("Host key verification failed.") && err.ko.contains("터미널에서"), "{}", err.ko);
+    assert!(err.en.contains("in a terminal"), "{}", err.en);
 }
 
 #[tokio::test]
