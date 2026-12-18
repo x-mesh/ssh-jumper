@@ -167,6 +167,7 @@ export interface LoginItemStatus {
 export const MAX_RETRIES_LIMIT = 10;
 export const getSettings = () => invoke<AppSettings>("get_settings");
 export const shouldOnboard = () => invoke<boolean>("should_onboard");
+export const getAppVersion = () => invoke<string>("app_version");
 export const setOnboardingDone = (done: boolean) => invoke<void>("set_onboarding_done", { done });
 export const saveSettings = (settings: AppSettings) => invoke<void>("save_settings", { settings });
 /** 기본 경로가 없거나 게이트웨이 MAC을 아직 모르면 null */

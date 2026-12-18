@@ -5,7 +5,7 @@ use ssh_jumper_core::profile::{Profile, SshConfig};
 use ssh_jumper_core::routes::RouteCandidate;
 use ssh_jumper_core::settings::AppSettings;
 use ssh_jumper_core::ssh_args::HostDefaults;
-use tauri::State;
+use tauri::{AppHandle, State};
 
 use crate::app_core::{AppCore, LoginItemStatus, Status, Traffic};
 
@@ -168,4 +168,10 @@ pub fn should_onboard(core: State<'_, AppCore>) -> bool {
 #[tauri::command]
 pub fn set_onboarding_done(core: State<'_, AppCore>, done: bool) -> Result<(), String> {
     core.set_onboarding_done(done).map_err(|e| user_message(&core, e))
+}
+
+/// tauri.conf.json의 버전. 릴리스 스크립트가 모든 매니페스트의 버전을 같게 맞춘다.
+#[tauri::command]
+pub fn app_version(app: AppHandle) -> String {
+    app.package_info().version.to_string()
 }

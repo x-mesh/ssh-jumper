@@ -2,6 +2,7 @@ import {
   errorText,
   getCurrentNetwork,
   getLoginItem,
+  getAppVersion,
   getSettings,
   listProfiles,
   MAX_RETRIES_LIMIT,
@@ -228,6 +229,10 @@ export function mountSettings(
             <div class="jk-setting">
               <div><b>${t("settings.notify")}</b><p>${t("settings.notifyHelp")}</p></div>
               <label class="jk-switch"><input type="checkbox" role="switch" id="se-notify" disabled> <span id="se-notify-label">${t("common.on")}</span></label>
+            </div>
+            <div class="jk-setting">
+              <div><b>${t("settings.version")}</b><p>${t("settings.versionHelp")}</p></div>
+              <span class="sj-mono" id="se-version">${t("common.loading")}</span>
             </div>
             <div class="jk-setting">
               <div><b>${t("settings.onboarding")}</b><p>${t("settings.onboardingHelp")}</p></div>
@@ -529,6 +534,13 @@ export function mountSettings(
   void loadMap();
   void loadNetwork();
   root.querySelector<HTMLButtonElement>("#se-onboarding")!.addEventListener("click", onOpenOnboarding);
+  void getAppVersion()
+    .then((v) => {
+      root.querySelector<HTMLElement>("#se-version")!.textContent = v;
+    })
+    .catch(() => {
+      root.querySelector<HTMLElement>("#se-version")!.textContent = t("common.none");
+    });
 
   void getSettings()
     .then((s) => {

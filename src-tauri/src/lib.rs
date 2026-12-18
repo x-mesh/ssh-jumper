@@ -78,6 +78,7 @@ pub fn run() {
             commands::get_current_network,
             commands::should_onboard,
             commands::set_onboarding_done,
+            commands::app_version,
         ])
         .build(tauri::generate_context!())
         .expect("Tauri 앱 빌드에 실패했습니다");
