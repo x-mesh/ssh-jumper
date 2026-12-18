@@ -63,14 +63,20 @@ async fn reports_stderr_lines_and_exit_code() {
     let dir = script_dir("exit");
     let ssh = fake_ssh(&dir, "echo 'first line' >&2\necho 'second line' >&2\nexit 3");
     let mut h = harness();
-    // 아무도 듣지 않는 포트라 Ready는 오지 않는다.
     let unused = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = unused.local_addr().unwrap().port();
     drop(unused);
 
     let _sup = Supervisor::spawn(&ssh, &["-N".into()], port, h.log.clone(), h.on_event.clone()).unwrap();
 
-    assert_eq!(next(&mut h.events).await, SshEvent::Exited { code: Some(3) });
+    // A parallel test can bind the port just released here, which makes the supervisor report Ready first.
+    let exited = loop {
+        match next(&mut h.events).await {
+            SshEvent::Ready => continue,
+            other => break other,
+        }
+    };
+    assert_eq!(exited, SshEvent::Exited { code: Some(3) });
     assert_eq!(*h.lines.lock().unwrap(), vec!["first line", "second line"]);
 }
 
