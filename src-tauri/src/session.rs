@@ -1,27 +1,24 @@
 use std::future::Future;
 use std::os::unix::fs::MetadataExt;
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use ssh_jumper_core::accounting::BucketSnapshot;
-use ssh_jumper_core::i18n::{L10n, Localize};
+use ssh_jumper_core::daemon::DaemonPaths;
+use ssh_jumper_core::i18n::{L10n, Lang, Localize};
 use ssh_jumper_core::latency::Latency;
-use ssh_jumper_core::launch;
 use ssh_jumper_core::logbuf::Level;
+use ssh_jumper_core::login_item;
 use ssh_jumper_core::state::State;
 use ssh_jumper_engine::LogFn;
 use ssh_jumper_engine::session::{ConnectParams, HelperLauncher, Session, SessionConfig};
 
+use crate::helper_install::{HelperInstaller, HelperReport, SystemRunner};
 use crate::logfile::AppLog;
 
 pub const HELPER_BINARY: &str = "ssh-jumper-helper";
 pub const SSH_PATH: &str = "/usr/bin/ssh";
-const OSASCRIPT_PATH: &str = "/usr/bin/osascript";
-const SOCKET_POLL_INTERVAL: Duration = Duration::from_millis(200);
-const SOCKET_POLL_ATTEMPTS: u32 = 75;
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -36,20 +33,73 @@ pub trait Engine: Send + Sync + 'static {
     fn pf_warning(&self) -> Option<L10n>;
     fn snapshot(&self) -> Vec<BucketSnapshot>;
     fn reset_traffic(&self);
+    fn helper_report(&self) -> BoxFuture<'_, Result<HelperReport, L10n>>;
+    fn uninstall_helper(&self) -> BoxFuture<'_, Result<(), L10n>>;
+    /// 관리자 암호 창 문구의 언어.
+    fn set_lang(&self, _lang: Lang) {}
+}
+
+/// 처음 필요할 때 만드는 설치기. 포워드만 있는 프로필은 번들 헬퍼 파일이 없어도 연결돼야 한다.
+struct LazyInstaller {
+    home: PathBuf,
+    log: Arc<AppLog>,
+    slot: Mutex<(Lang, Option<Arc<HelperInstaller>>)>,
+}
+
+impl LazyInstaller {
+    fn set_lang(&self, lang: Lang) {
+        let mut slot = self.slot.lock().expect("설치기 잠금이 오염되었습니다");
+        slot.0 = lang;
+        if let Some(installer) = &slot.1 {
+            installer.set_lang(lang);
+        }
+    }
+
+    fn get(&self) -> Result<Arc<HelperInstaller>, L10n> {
+        let mut slot = self.slot.lock().expect("설치기 잠금이 오염되었습니다");
+        if let Some(installer) = &slot.1 {
+            return Ok(installer.clone());
+        }
+        let uid = std::fs::metadata(&self.home)
+            .map_err(|e| {
+                L10n::new(
+                    format!("{}의 소유자를 확인하지 못했습니다: {e}", self.home.display()),
+                    format!("Could not determine the owner of {}: {e}", self.home.display()),
+                )
+            })?
+            .uid();
+        let exe = current_exe()?;
+        let installer = Arc::new(HelperInstaller::new(
+            DaemonPaths::system(),
+            helper_path(&exe)?,
+            uid,
+            login_item::bundled_executable(&exe).is_ok(),
+            Arc::new(SystemRunner),
+            self.log.clone(),
+        ));
+        installer.set_lang(slot.0);
+        slot.1 = Some(installer.clone());
+        Ok(installer)
+    }
 }
 
 pub struct SessionEngine {
-    home: PathBuf,
     log: Arc<AppLog>,
     session: Mutex<Option<Arc<Session>>>,
+    installer: Arc<LazyInstaller>,
 }
 
 impl SessionEngine {
     pub fn new(home: PathBuf, log: Arc<AppLog>) -> Self {
-        Self {
+        let installer = Arc::new(LazyInstaller {
             home,
+            log: log.clone(),
+            slot: Mutex::new((Lang::Ko, None)),
+        });
+        Self {
             log,
             session: Mutex::new(None),
+            installer,
         }
     }
 
@@ -66,25 +116,20 @@ impl SessionEngine {
         if let Some(session) = slot.as_ref() {
             return Ok(session.clone());
         }
-        let uid = std::fs::metadata(&self.home)
-            .map_err(|e| {
-                L10n::new(
-                    format!("{}의 소유자를 확인하지 못했습니다: {e}", self.home.display()),
-                    format!("Could not determine the owner of {}: {e}", self.home.display()),
-                )
-            })?
-            .uid();
         let socks_port = free_loopback_port()?;
         let config = SessionConfig {
             ssh_path: PathBuf::from(SSH_PATH),
-            helper_socket: PathBuf::from(launch::helper_socket_path(uid)),
+            helper_socket: DaemonPaths::system().socket,
             socks_port,
         };
         let log = self.log.clone();
         let log_fn: LogFn = Arc::new(move |level, source, message| {
             log.push(level, source, message);
         });
-        let launcher = OsascriptLauncher::new(uid, self.log.clone());
+        let launcher = DaemonLauncher {
+            installer: self.installer.clone(),
+            log: self.log.clone(),
+        };
         let session = Arc::new(Session::start(config, launcher, log_fn));
         *slot = Some(session.clone());
         Ok(session)
@@ -154,83 +199,42 @@ impl Engine for SessionEngine {
             session.reset_traffic();
         }
     }
+
+    fn helper_report(&self) -> BoxFuture<'_, Result<HelperReport, L10n>> {
+        Box::pin(async move { self.installer.get()?.report().await })
+    }
+
+    fn uninstall_helper(&self) -> BoxFuture<'_, Result<(), L10n>> {
+        Box::pin(async move {
+            // 끝날 헬퍼의 연결을 들고 있으면 다음 연결이 재설치 대신 HelperLost로 끝난다.
+            if let Some(session) = self.current() {
+                session.release_helper().await;
+            }
+            self.installer.get()?.uninstall().await
+        })
+    }
+
+    fn set_lang(&self, lang: Lang) {
+        self.installer.set_lang(lang);
+    }
 }
 
-/// 같은 폴더의 헬퍼를 `osascript`의 관리자 권한으로 띄우고 소켓이 생길 때까지 기다린다.
-pub struct OsascriptLauncher {
-    uid: u32,
-    socket: PathBuf,
+/// 연결 전에 설치된 LaunchDaemon 헬퍼를 확인하고 필요하면 설치한다.
+pub struct DaemonLauncher {
+    installer: Arc<LazyInstaller>,
     log: Arc<AppLog>,
 }
 
-impl OsascriptLauncher {
-    pub fn new(uid: u32, log: Arc<AppLog>) -> Self {
-        Self {
-            uid,
-            socket: PathBuf::from(launch::helper_socket_path(uid)),
-            log,
-        }
-    }
-
-    async fn run(&self) -> Result<(), L10n> {
-        if UnixStream::connect(&self.socket).is_ok() {
-            return Ok(());
-        }
-        let helper = helper_path()?;
-        let helper = helper
-            .to_str()
-            .ok_or_else(|| {
-                L10n::new(
-                    format!("헬퍼 경로가 UTF-8이 아닙니다: {}", helper.display()),
-                    format!("The helper path is not valid UTF-8: {}", helper.display()),
-                )
-            })?;
-        let output = tokio::process::Command::new(OSASCRIPT_PATH)
-            .args(launch::osascript_args(helper, self.uid))
-            .output()
-            .await
-            .map_err(|e| {
-                L10n::new(
-                    format!("osascript를 실행하지 못했습니다: {e}"),
-                    format!("Could not run osascript: {e}"),
-                )
-            })?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            let stderr = stderr.trim();
-            return Err(if stderr.contains("-128") || stderr.contains("User canceled") {
-                L10n::new(
-                    "관리자 암호 입력이 취소되었습니다",
-                    "The administrator password prompt was canceled",
-                )
-            } else {
-                L10n::new(
-                    format!("헬퍼를 관리자 권한으로 실행하지 못했습니다: {stderr}"),
-                    format!("Could not start the helper with administrator privileges: {stderr}"),
-                )
-            });
-        }
-        for _ in 0..SOCKET_POLL_ATTEMPTS {
-            if self.socket.exists() {
-                return Ok(());
-            }
-            tokio::time::sleep(SOCKET_POLL_INTERVAL).await;
-        }
-        let secs = SOCKET_POLL_INTERVAL.as_secs_f64() * f64::from(SOCKET_POLL_ATTEMPTS);
-        Err(L10n::new(
-            format!("헬퍼 소켓이 {secs}초 안에 생기지 않았습니다: {}", self.socket.display()),
-            format!("The helper socket did not appear within {secs} seconds: {}", self.socket.display()),
-        ))
-    }
-}
-
-fn helper_path() -> Result<PathBuf, L10n> {
-    let exe = std::env::current_exe().map_err(|e| {
+fn current_exe() -> Result<PathBuf, L10n> {
+    std::env::current_exe().map_err(|e| {
         L10n::new(
             format!("실행 파일 위치를 확인하지 못했습니다: {e}"),
             format!("Could not determine the executable location: {e}"),
         )
-    })?;
+    })
+}
+
+fn helper_path(exe: &Path) -> Result<PathBuf, L10n> {
     let dir = exe.parent().ok_or_else(|| {
         L10n::new(
             format!("실행 파일의 폴더를 찾지 못했습니다: {}", exe.display()),
@@ -238,7 +242,7 @@ fn helper_path() -> Result<PathBuf, L10n> {
         )
     })?;
     let helper = dir.join(HELPER_BINARY);
-    if Path::new(&helper).is_file() {
+    if helper.is_file() {
         Ok(helper)
     } else {
         Err(L10n::new(
@@ -248,9 +252,12 @@ fn helper_path() -> Result<PathBuf, L10n> {
     }
 }
 
-impl HelperLauncher for OsascriptLauncher {
+impl HelperLauncher for DaemonLauncher {
     async fn launch(&self) -> Result<(), L10n> {
-        let result = self.run().await;
+        let result = match self.installer.get() {
+            Ok(installer) => installer.ensure().await,
+            Err(e) => Err(e),
+        };
         if let Err(reason) = &result {
             self.log.push(Level::Error, "launcher", &reason.ko);
         }

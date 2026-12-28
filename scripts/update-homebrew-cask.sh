@@ -53,8 +53,8 @@ cask "ssh-jumper" do
   app "ssh-jumper.app"
 
   # Covers a copy installed by \`make install\`, which brew never uninstalls.
-  # Quitting the app closes the helper socket, and the root helper then removes
-  # its pf rules and resolver files and exits on its own.
+  # Quitting the app closes the helper connection, and the root helper then
+  # removes its pf rules and resolver files and exits on its own.
   preflight_steps do
     if_path_exists "ssh-jumper.app", base: :appdir do
       terminate_process "ssh-jumper"
@@ -67,11 +67,21 @@ cask "ssh-jumper" do
         must_succeed: false
   end
 
-  uninstall quit: "com.sshjumper.app"
+  # brew also runs these steps during an upgrade. The upgrade removes the root
+  # helper, and the app installs it again on the next connection that needs it.
+  # The login item plist is only in \`zap\`, so an upgrade keeps that setting.
+  uninstall launchctl: "com.sshjumper.helper",
+            quit:      "com.sshjumper.app",
+            delete:    [
+              "/Library/PrivilegedHelperTools/com.sshjumper.helper",
+              "/var/run/com.sshjumper.helper.sock",
+              "/var/log/com.sshjumper.helper.log",
+            ]
 
   zap trash: [
     "~/Library/Application Support/com.sshjumper.app",
     "~/Library/Caches/com.sshjumper.app",
+    "~/Library/LaunchAgents/com.sshjumper.app.plist",
     "~/Library/WebKit/com.sshjumper.app",
   ]
 
@@ -79,8 +89,12 @@ cask "ssh-jumper" do
     ssh-jumper is distributed with ad-hoc signing and without Apple notarization.
     This cask removes the quarantine attribute after installation.
 
-    Connecting a profile with ranges or DNS asks for an administrator password
-    to start the bundled network helper.
+    When you connect a profile with ranges or DNS, the app installs a network
+    helper in /Library/PrivilegedHelperTools and asks for an administrator
+    password at that time. Later connections do not ask for it.
+
+    brew upgrade and brew uninstall remove the helper and ask for your password
+    (sudo) in the terminal. The app installs the helper again when it needs it.
   CAVEATS
 end
 CASK

@@ -2,6 +2,13 @@ APP_NAME    := ssh-jumper
 APP_BUNDLE  := target/release/bundle/macos/$(APP_NAME).app
 INSTALL_DIR ?= /Applications
 
+# sudo로 지우는 대상이라 명령줄이나 환경 변수로 바꾸지 못하게 한다.
+override HELPER_LABEL := com.sshjumper.helper
+override HELPER_BIN := /Library/PrivilegedHelperTools/com.sshjumper.helper
+override HELPER_PLIST := /Library/LaunchDaemons/com.sshjumper.helper.plist
+override HELPER_SOCK := /var/run/com.sshjumper.helper.sock
+override HELPER_LOG := /var/log/com.sshjumper.helper.log
+
 .DEFAULT_GOAL := help
 .PHONY: help deps dev build build-debug package version bump install uninstall run test lint check clean
 
@@ -45,7 +52,22 @@ install: build ## 릴리스 .app을 /Applications에 설치 (INSTALL_DIR로 변�
 	ditto "$(APP_BUNDLE)" "$(INSTALL_DIR)/$(APP_NAME).app"
 	@echo "설치 완료: $(INSTALL_DIR)/$(APP_NAME).app"
 
-uninstall: ## 설치한 앱 삭제
+uninstall: ## 설치한 앱과 root 소유 헬퍼 삭제 (헬퍼가 있으면 sudo 암호를 묻습니다)
+	@if pgrep -x $(APP_NAME) >/dev/null; then \
+		echo "실행 중인 $(APP_NAME)을 종료합니다."; \
+		osascript -e 'quit app "$(APP_NAME)"' || true; \
+		sleep 2; \
+	fi
+	@if [ -e "$(HELPER_PLIST)" ] || [ -e "$(HELPER_BIN)" ] || launchctl print system/$(HELPER_LABEL) >/dev/null 2>&1; then \
+		echo "root 헬퍼를 삭제합니다. sudo 암호를 묻습니다."; \
+		sudo launchctl bootout system/$(HELPER_LABEL) || true; \
+		sudo rm -f "$(HELPER_BIN)" "$(HELPER_PLIST)" "$(HELPER_SOCK)" "$(HELPER_LOG)" || exit 1; \
+		n=0; \
+		while launchctl print system/$(HELPER_LABEL) >/dev/null 2>&1; do \
+			if [ "$$n" -ge 50 ]; then echo "오류: 헬퍼 job이 아직 로드되어 있습니다: system/$(HELPER_LABEL)" >&2; exit 1; fi; \
+			sleep 0.2; n=$$((n+1)); \
+		done; \
+	fi
 	rm -rf "$(INSTALL_DIR)/$(APP_NAME).app"
 
 run: ## 설치한 앱 실행

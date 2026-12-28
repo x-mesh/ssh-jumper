@@ -1,8 +1,6 @@
-pub fn helper_socket_path(uid: u32) -> String {
-    format!("/var/run/ssh-jumper-{uid}.sock")
-}
+use crate::i18n::L10n;
 
-fn shell_quote(s: &str) -> String {
+pub(crate) fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
 }
 
@@ -10,17 +8,24 @@ fn applescript_escape(s: &str) -> String {
     s.replace('\\', r"\\").replace('"', r#"\""#)
 }
 
-/// `osascript`에 넘길 인자. 경로는 셸 인용 뒤 AppleScript 문자열로 한 번 더 이스케이프한다.
-pub fn osascript_args(helper_path: &str, uid: u32) -> Vec<String> {
-    let shell = format!(
-        "{} --uid {uid} > /dev/null 2>&1 &",
-        shell_quote(helper_path)
-    );
-    vec![
+/// 설치·제거 스크립트를 관리자 권한으로 실행하는 `osascript` 인자.
+pub fn admin_shell_args(script: &str, prompt: &str) -> Result<Vec<String>, L10n> {
+    if script
+        .chars()
+        .chain(prompt.chars())
+        .any(|c| c.is_ascii_control())
+    {
+        return Err(L10n::new(
+            "관리자 실행 스크립트와 문구에는 제어 문자를 쓸 수 없습니다",
+            "The administrator script and prompt cannot contain control characters",
+        ));
+    }
+    Ok(vec![
         "-e".into(),
         format!(
-            "do shell script \"{}\" with administrator privileges",
-            applescript_escape(&shell)
+            "do shell script \"{}\" with prompt \"{}\" with administrator privileges",
+            applescript_escape(script),
+            applescript_escape(prompt)
         ),
-    ]
+    ])
 }

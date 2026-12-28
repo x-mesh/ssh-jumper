@@ -33,6 +33,8 @@ struct Fixture {
     /// 가짜 헬퍼가 `check_pf`에 돌려줄 응답. 검사 요청은 `requests`에 남기지 않고 `pf_checks`로 센다.
     pf_reply: Arc<Mutex<Response>>,
     pf_checks: Arc<AtomicUsize>,
+    /// 연결의 첫 요청으로 온 `check_pf`마다, 그때까지 쌓인 `requests` 수.
+    handshakes: Arc<Mutex<Vec<usize>>>,
     logs: Arc<Mutex<Vec<String>>>,
     session: Session,
     socks: Option<TcpListener>,
@@ -49,6 +51,10 @@ impl Fixture {
 
     fn requests(&self) -> Vec<Request> {
         self.requests.lock().unwrap().clone()
+    }
+
+    fn handshakes(&self) -> Vec<usize> {
+        self.handshakes.lock().unwrap().clone()
     }
 }
 
@@ -80,10 +86,11 @@ exit 255
 }
 
 async fn fixture(name: &str) -> Fixture {
-    fixture_with(name, None).await
+    fixture_with(name, None, false).await
 }
 
-async fn fixture_with(name: &str, launch_error: Option<&str>) -> Fixture {
+/// `helper_hangs_up`이면 가짜 헬퍼가 첫 요청을 받자마자 연결을 닫는다.
+async fn fixture_with(name: &str, launch_error: Option<&str>, helper_hangs_up: bool) -> Fixture {
     // 상태 대기에는 제한 시간이 없어서, 버그가 있으면 테스트가 멈추는 대신 프로세스를 끝낸다.
     std::thread::spawn(|| {
         std::thread::sleep(Duration::from_secs(120));
@@ -97,28 +104,38 @@ async fn fixture_with(name: &str, launch_error: Option<&str>) -> Fixture {
     let requests: Arc<Mutex<Vec<Request>>> = Arc::default();
     let pf_reply = Arc::new(Mutex::new(Response::ok()));
     let pf_checks = Arc::new(AtomicUsize::new(0));
+    let handshakes: Arc<Mutex<Vec<usize>>> = Arc::default();
     let socket = dir.join("h.sock");
     let helper = UnixListener::bind(&socket).unwrap();
     let seen = requests.clone();
     let reply = pf_reply.clone();
     let checks = pf_checks.clone();
+    let shaken = handshakes.clone();
     tokio::spawn(async move {
         loop {
             let (stream, _) = helper.accept().await.unwrap();
             let seen = seen.clone();
             let reply = reply.clone();
             let checks = checks.clone();
+            let shaken = shaken.clone();
             tokio::spawn(async move {
                 let (r, mut w) = stream.into_split();
                 let mut lines = BufReader::new(r).lines();
+                let mut first = true;
                 while let Some(line) = lines.next_line().await.unwrap() {
+                    if helper_hangs_up {
+                        return;
+                    }
                     let request = ipc::decode_request(&line).unwrap();
                     let response = match &request {
                         Request::Natlook { .. } => Response::dst("10.0.0.1:80".parse().unwrap()),
                         Request::CheckPf => reply.lock().unwrap().clone(),
                         _ => Response::ok(),
                     };
-                    if request == Request::CheckPf {
+                    if std::mem::take(&mut first) && request == Request::CheckPf {
+                        let before = seen.lock().unwrap().len();
+                        shaken.lock().unwrap().push(before);
+                    } else if request == Request::CheckPf {
                         checks.fetch_add(1, Ordering::SeqCst);
                     } else {
                         seen.lock().unwrap().push(request);
@@ -149,6 +166,7 @@ async fn fixture_with(name: &str, launch_error: Option<&str>) -> Fixture {
         requests,
         pf_reply,
         pf_checks,
+        handshakes,
         logs,
         session,
         socks: Some(socks),
@@ -295,7 +313,7 @@ async fn three_failed_reconnects_flush_rules_and_end_in_error() {
 
 #[tokio::test]
 async fn helper_launch_failure_reports_the_reason_without_starting_ssh_or_retrying() {
-    let f = fixture_with("launchfail", Some("관리자 암호 입력이 취소되었습니다")).await;
+    let f = fixture_with("launchfail", Some("관리자 암호 입력이 취소되었습니다"), false).await;
     let mut state = f.session.subscribe();
 
     f.session.connect(params(&[], &["10.0.0.0/8"])).await;
@@ -586,6 +604,82 @@ async fn no_pf_check_without_ranges() {
     wait_for(&mut state, |s| *s == State::Connected).await;
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(f.pf_checks.load(Ordering::SeqCst), 0);
+    f.session.disconnect().await;
+    fs::write(f.marker(), "").unwrap();
+}
+
+#[tokio::test]
+async fn helper_handshake_happens_once_before_the_rules() {
+    let f = fixture("handshake").await;
+    let mut state = f.session.subscribe();
+
+    f.session.connect(params(&[], &["10.0.0.0/8"])).await;
+    wait_for(&mut state, |s| *s == State::Connected).await;
+    until("set_rules", || !f.requests().is_empty()).await;
+    assert_eq!(f.handshakes(), [0], "handshake는 SetRules보다 먼저 와야 합니다");
+
+    f.session.set_enabled(&["172.16.0.0/12".into()]).await.unwrap();
+    f.session.set_enabled(&[]).await.unwrap();
+    f.session.set_enabled(&["10.0.0.0/8".into()]).await.unwrap();
+    assert_eq!(f.handshakes(), [0]);
+
+    f.session.disconnect().await;
+    fs::write(f.marker(), "").unwrap();
+}
+
+#[tokio::test]
+async fn helper_that_hangs_up_fails_the_connection_before_ssh_starts() {
+    let f = fixture_with("notready", None, true).await;
+    let mut state = f.session.subscribe();
+
+    f.session.connect(params(&[], &["10.0.0.0/8"])).await;
+    let State::Error { message } = wait_for(&mut state, |s| matches!(s, State::Error { .. })).await else {
+        unreachable!()
+    };
+
+    assert!(message.ko.contains("헬퍼를 준비하지 못했습니다"), "{message}");
+    assert!(message.ko.contains("헬퍼가 응답하지 않습니다"), "{message}");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(f.ssh_runs(), 0);
+    assert_eq!(f.launches.load(Ordering::SeqCst), 1, "재시도하지 않아야 합니다");
+}
+
+#[tokio::test]
+async fn released_helper_is_prepared_again_on_the_next_connection() {
+    let f = fixture("release").await;
+    let mut state = f.session.subscribe();
+
+    f.session.connect(params(&[], &["10.0.0.0/8"])).await;
+    wait_for(&mut state, |s| *s == State::Connected).await;
+    assert_eq!(f.launches.load(Ordering::SeqCst), 1);
+    f.session.disconnect().await;
+    f.session.release_helper().await;
+
+    f.session.connect(params(&[], &["10.0.0.0/8"])).await;
+    wait_for(&mut state, |s| *s == State::Connected).await;
+    assert_eq!(f.launches.load(Ordering::SeqCst), 2);
+    assert_eq!(f.handshakes().len(), 2);
+
+    f.session.disconnect().await;
+    fs::write(f.marker(), "").unwrap();
+}
+
+#[tokio::test]
+async fn release_helper_is_ignored_while_connected() {
+    let f = fixture("release-active").await;
+    let mut state = f.session.subscribe();
+
+    f.session.connect(params(&[], &["10.0.0.0/8"])).await;
+    wait_for(&mut state, |s| *s == State::Connected).await;
+    until("set_rules", || !f.requests().is_empty()).await;
+    f.session.release_helper().await;
+    f.session.set_enabled(&["172.16.0.0/12".into()]).await.unwrap();
+
+    assert_eq!(f.launches.load(Ordering::SeqCst), 1);
+    let requests = f.requests();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert!(matches!(requests[1], Request::SetRules { .. }), "{requests:?}");
+
     f.session.disconnect().await;
     fs::write(f.marker(), "").unwrap();
 }

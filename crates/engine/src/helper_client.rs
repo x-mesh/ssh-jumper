@@ -15,6 +15,8 @@ use tokio::sync::Mutex;
 use crate::proxy::OrigDst;
 
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+// launchd는 job을 10초에 한 번만 띄워, 직전에 끝난 헬퍼의 첫 응답은 일반 제한보다 늦을 수 있다.
+pub const READY_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum HelperError {
@@ -22,6 +24,8 @@ pub enum HelperError {
     HelperLost,
     #[error("헬퍼 응답이 {}초 안에 오지 않았습니다", REQUEST_TIMEOUT.as_secs())]
     Timeout,
+    #[error("헬퍼가 {}초 안에 준비되지 않았습니다", READY_TIMEOUT.as_secs())]
+    NotReady,
     #[error("헬퍼가 요청을 거부했습니다: {message}")]
     Rejected {
         code: Option<ErrorCode>,
@@ -54,6 +58,13 @@ impl HelperClient {
 
     pub async fn connect(path: &Path) -> std::io::Result<Self> {
         Ok(Self::new(UnixStream::connect(path).await?))
+    }
+
+    /// 연결 직후의 첫 교환. 응답이 오면 거부여도 헬퍼는 준비된 것이다.
+    pub async fn wait_ready(&self) -> Result<(), HelperError> {
+        self.send(&Request::CheckPf, READY_TIMEOUT, HelperError::NotReady)
+            .await
+            .map(|_| ())
     }
 
     pub async fn set_rules(
@@ -105,20 +116,7 @@ impl HelperClient {
     }
 
     async fn call(&self, request: &Request) -> Result<ipc::Response, HelperError> {
-        let mut guard = self.io.lock().await;
-        let io = guard.as_mut().ok_or(HelperError::HelperLost)?;
-        let outcome = tokio::time::timeout(REQUEST_TIMEOUT, exchange(io, request)).await;
-        let response = match outcome {
-            Ok(Ok(response)) => response,
-            Ok(Err(e)) => {
-                *guard = None;
-                return Err(e);
-            }
-            Err(_) => {
-                *guard = None;
-                return Err(HelperError::Timeout);
-            }
-        };
+        let response = self.send(request, REQUEST_TIMEOUT, HelperError::Timeout).await?;
         if response.ok {
             Ok(response)
         } else {
@@ -126,6 +124,28 @@ impl HelperClient {
                 code: response.code,
                 message: response.message.unwrap_or_else(|| L10n::raw("")),
             })
+        }
+    }
+
+    async fn send(
+        &self,
+        request: &Request,
+        limit: Duration,
+        on_timeout: HelperError,
+    ) -> Result<ipc::Response, HelperError> {
+        let mut guard = self.io.lock().await;
+        let io = guard.as_mut().ok_or(HelperError::HelperLost)?;
+        let outcome = tokio::time::timeout(limit, exchange(io, request)).await;
+        match outcome {
+            Ok(Ok(response)) => Ok(response),
+            Ok(Err(e)) => {
+                *guard = None;
+                Err(e)
+            }
+            Err(_) => {
+                *guard = None;
+                Err(on_timeout)
+            }
         }
     }
 }

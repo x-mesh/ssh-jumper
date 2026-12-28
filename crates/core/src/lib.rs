@@ -1,5 +1,6 @@
 pub mod accounting;
 pub mod cidr;
+pub mod daemon;
 pub mod dns;
 pub mod hostnames;
 pub mod i18n;

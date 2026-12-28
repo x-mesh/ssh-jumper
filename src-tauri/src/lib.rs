@@ -7,6 +7,7 @@ use tauri::{Manager, RunEvent, WindowEvent};
 pub mod app_core;
 pub mod auto_connect;
 pub mod commands;
+pub mod helper_install;
 pub mod logfile;
 pub mod netinfo;
 pub mod session;
@@ -80,6 +81,8 @@ pub fn run() {
             commands::should_onboard,
             commands::set_onboarding_done,
             commands::app_version,
+            commands::get_helper_status,
+            commands::uninstall_helper,
         ])
         .build(tauri::generate_context!())
         .expect("Tauri 앱 빌드에 실패했습니다");

@@ -290,7 +290,7 @@ export function mountProfiles(
           : offerConnect && needsAdmin(d)
             ? `<p class="jk-hint">${t("profiles.connectNeedsAdmin")}</p>`
             : "";
-    // Enter는 폼의 첫 submit 버튼을 누르므로, 관리자 암호 창까지 가는 '저장하고 연결'은 뒤에 둔다.
+    // Enter는 폼의 첫 submit 버튼을 누르므로, 관리자 암호 창까지 갈 수 있는 '저장하고 연결'은 뒤에 둔다.
     const submitButtons = offerConnect
       ? `<button type="submit" class="jk-btn">${icon("check")} ${t("profiles.save")}</button>
           <button type="submit" class="jk-btn jk-btn-primary" name="then" value="connect">${icon("link")} ${t("profiles.saveConnect")}</button>`
