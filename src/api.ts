@@ -167,6 +167,17 @@ export interface LoginItemStatus {
   reason: string | null;
 }
 
+export type HelperState = "not_installed" | "ready" | "outdated" | "other_user" | "broken" | "not_loaded";
+
+export interface HelperStatus {
+  state: HelperState;
+  message: string;
+  removable: boolean;
+}
+
+export const getHelperStatus = () => invoke<HelperStatus>("get_helper_status");
+export const uninstallHelper = () => invoke<HelperStatus>("uninstall_helper");
+
 export const MAX_RETRIES_LIMIT = 10;
 export const getSettings = () => invoke<AppSettings>("get_settings");
 export const shouldOnboard = () => invoke<boolean>("should_onboard");

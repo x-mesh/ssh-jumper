@@ -60,7 +60,20 @@ Add and enable a range such as `10.20.0.0/16` to reach multiple services at thei
 
 For internal names, specify a DNS server and the domains it should resolve. The returned IP address must fall within an enabled, non-excluded range for the connection to use the tunnel.
 
-macOS prompts for administrator credentials when connecting a profile with ranges or DNS, including on automatic connections.
+When you connect a profile with ranges or DNS, the app installs a network helper in `/Library/PrivilegedHelperTools`. The app registers the helper as a LaunchDaemon. macOS asks for an administrator password only to install, update, or remove the helper. Usual connections do not ask for it.
+
+If a dialog asks to replace the helper and you did not update or reinstall the app, cancel it.
+
+To remove only the helper, open **Settings**. Under **Network helper**, click **Remove**.
+
+To remove the app and the helper, use the method that matches your installation:
+
+- If you installed the app with Homebrew, run `brew uninstall --cask x-mesh/tap/ssh-jumper`.
+- If you installed the app from source, run `make uninstall`.
+
+If you only move the app to the Trash, the helper stays on your Mac.
+
+If the helper is installed, `brew upgrade` removes it and asks for your password in the terminal. The app installs the helper again on your next connection with ranges or DNS.
 
 ## Development
 

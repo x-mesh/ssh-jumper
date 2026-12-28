@@ -1,24 +1,10 @@
+use std::path::Path;
 use std::process::Command;
 
+use ssh_jumper_core::daemon::{DaemonPaths, install_script};
 use ssh_jumper_core::launch::*;
 
-#[test]
-fn socket_path() {
-    assert_eq!(helper_socket_path(501), "/var/run/ssh-jumper-501.sock");
-}
-
-#[test]
-fn plain_path() {
-    let args = osascript_args("/Applications/ssh-jumper.app/helper", 501);
-    assert_eq!(args[0], "-e");
-    assert_eq!(
-        args[1],
-        "do shell script \"'/Applications/ssh-jumper.app/helper' --uid 501 > /dev/null 2>&1 &\" with administrator privileges"
-    );
-    assert_eq!(args.len(), 2);
-}
-
-/// AppleScript 문자열 리터럴을 풀어 셸에 넘기고 인자가 한 개로 남는지 본다.
+/// AppleScript 문자열 리터럴을 푼다.
 fn script_literal(arg: &str) -> String {
     let body = arg
         .strip_prefix("do shell script \"")
@@ -38,32 +24,61 @@ fn script_literal(arg: &str) -> String {
 }
 
 #[test]
-fn awkward_paths_stay_one_argument() {
-    let paths = [
-        "/tmp/a b/helper",
-        "/tmp/it's/helper",
-        "/tmp/say \"hi\"/helper",
-        r"/tmp/back\slash/helper",
-        r#"/tmp/'"\ mix/helper"#,
-        "/tmp/$(touch pwned)/`x`/helper",
-    ];
-    for path in paths {
-        let args = osascript_args(path, 501);
-        let shell = script_literal(&args[1]);
-        let tail = " --uid 501 > /dev/null 2>&1 &";
-        let quoted = shell
-            .strip_suffix(tail)
-            .unwrap_or_else(|| panic!("꼬리 불일치: {shell}"));
-        let out = Command::new("/bin/sh")
-            .arg("-c")
-            .arg(format!("set -- {quoted}; printf '%s\\n%s' \"$#\" \"$1\""))
-            .output()
-            .unwrap();
-        assert!(out.status.success(), "{path}");
-        assert_eq!(
-            String::from_utf8(out.stdout).unwrap(),
-            format!("1\n{path}"),
-            "{path}"
-        );
+fn admin_args_exact() {
+    assert_eq!(
+        admin_shell_args("echo hi", "p").unwrap(),
+        [
+            "-e",
+            "do shell script \"echo hi\" with prompt \"p\" with administrator privileges"
+        ]
+    );
+}
+
+#[test]
+fn admin_args_reject_control_characters() {
+    for bad in ["a\nb", "a\rb", "a\tb", "a\0b", "a\u{7f}b"] {
+        assert!(admin_shell_args(bad, "p").is_err(), "{bad:?}");
+        assert!(admin_shell_args("echo hi", bad).is_err(), "{bad:?}");
     }
+}
+
+#[test]
+fn admin_args_keep_quotes_and_backslashes() {
+    let script = r#"printf '%s' "a\b" 'c"d' '\"' \\"#;
+    let prompt = r#"따옴표 " 와 역슬래시 \"#;
+    let args = admin_shell_args(script, prompt).unwrap();
+    let joined = args[1].replacen(
+        "\" with prompt \"",
+        "\" with administrator privileges\u{0}\"",
+        1,
+    );
+    let (head, tail) = joined.split_once('\u{0}').unwrap();
+    assert_eq!(script_literal(head), script);
+    assert_eq!(script_literal(&format!("do shell script {tail}")), prompt);
+}
+
+#[test]
+fn install_script_compiles_as_applescript() {
+    let script = install_script(
+        &DaemonPaths::system(),
+        Path::new("/Applications/ssh-jumper.app/Contents/MacOS/ssh-jumper-helper"),
+        501,
+    )
+    .unwrap();
+    let args = admin_shell_args(&script, r#"헬퍼를 "설치"합니다 \ 'x'"#).unwrap();
+    let dir = std::env::temp_dir().join(format!("ssh-jumper-osacompile-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    // 컴파일만 한다. 이 스크립트는 실제 시스템 경로를 가리키므로 실행하지 않는다.
+    let out = Command::new("/usr/bin/osacompile")
+        .arg("-o")
+        .arg(dir.join("x.scpt"))
+        .args(&args)
+        .output()
+        .unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
 }

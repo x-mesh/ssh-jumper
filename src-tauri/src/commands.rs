@@ -7,7 +7,7 @@ use ssh_jumper_core::settings::AppSettings;
 use ssh_jumper_core::ssh_args::HostDefaults;
 use tauri::{AppHandle, State};
 
-use crate::app_core::{AppCore, LoginItemStatus, Status, Traffic};
+use crate::app_core::{AppCore, HelperStatus, LoginItemStatus, Status, Traffic};
 
 /// 프런트엔드에 돌려줄 오류 문구. 표시 언어는 호출 시점의 설정을 따른다.
 fn user_message(core: &AppCore, error: impl Localize) -> String {
@@ -179,4 +179,14 @@ pub fn set_onboarding_done(core: State<'_, AppCore>, done: bool) -> Result<(), S
 #[tauri::command]
 pub fn app_version(app: AppHandle) -> String {
     app.package_info().version.to_string()
+}
+
+#[tauri::command]
+pub async fn get_helper_status(core: State<'_, AppCore>) -> Result<HelperStatus, String> {
+    core.helper_status().await.map_err(|e| user_message(&core, e))
+}
+
+#[tauri::command]
+pub async fn uninstall_helper(core: State<'_, AppCore>) -> Result<HelperStatus, String> {
+    core.uninstall_helper().await.map_err(|e| user_message(&core, e))
 }

@@ -47,7 +47,8 @@ fn is_pf_conflict(code: ErrorCode) -> bool {
     )
 }
 
-/// 관리자 권한 헬퍼를 띄운다. 이미 떠 있는지는 구현이 판단한다.
+/// 관리자 권한 헬퍼를 접속할 수 있게 준비한다.
+/// 구현은 헬퍼 소켓에 접속해 보지 않는다. 소켓 활성화에서는 접속이 헬퍼를 띄운다.
 pub trait HelperLauncher: Send + Sync + 'static {
     fn launch(&self) -> impl Future<Output = Result<(), L10n>> + Send;
 }
@@ -88,6 +89,7 @@ enum Msg {
     Ssh(u64, SshEvent),
     Retry(u64),
     CheckPf,
+    ReleaseHelper(Ack),
 }
 
 pub struct Session {
@@ -211,6 +213,11 @@ impl Session {
         Ok(())
     }
 
+    /// 연결 중이 아니면 헬퍼 연결을 놓는다. 클라이언트를 닫으면 헬퍼가 정리하고 끝난다.
+    pub async fn release_helper(&self) {
+        self.request(Msg::ReleaseHelper).await;
+    }
+
     async fn request(&self, make: impl FnOnce(Ack) -> Msg) {
         let (ack, done) = oneshot::channel();
         if self.tx.send(make(ack)).is_ok() {
@@ -308,6 +315,14 @@ impl<L: HelperLauncher> Actor<L> {
                     self.handle(Event::RetryTimerFired).await;
                 }
                 Msg::CheckPf => self.check_pf().await,
+                Msg::ReleaseHelper(ack) => {
+                    if self.state.is_active() {
+                        self.log(Level::Warn, "연결 중이라 헬퍼 연결을 놓지 않았습니다");
+                    } else {
+                        self.drop_helper();
+                    }
+                    let _ = ack.send(());
+                }
                 Msg::Ssh(..) | Msg::Retry(_) => {}
             }
         }
@@ -643,6 +658,12 @@ impl<L: HelperLauncher> Actor<L> {
                 }
             }
         };
+        client.wait_ready().await.map_err(|e| {
+            L10n::new(
+                format!("헬퍼가 응답하지 않습니다. 다른 ssh-jumper가 헬퍼를 쓰고 있지 않은지 확인하세요: {e}"),
+                "The helper did not answer. Check that no other ssh-jumper is using the helper.",
+            )
+        })?;
         let proxy = Proxy::start(
             client.clone(),
             self.table.clone(),

@@ -112,7 +112,7 @@ export function applyHostDefaults(d: Draft, h: HostDefaults, overwrite: boolean)
   if (overwrite || d.jump.length === 0) d.jump = [...h.jump];
 }
 
-/** 대역이나 DNS를 쓰면 헬퍼가 관리자 권한으로 떠야 해서 연결할 때 암호를 묻는다. */
+/** 대역이나 DNS를 쓰면 root 헬퍼가 필요하다. 헬퍼를 설치하거나 교체해야 할 때 연결이 관리자 암호를 묻는다. */
 export function needsAdmin(d: Draft): boolean {
   return d.cidrs.some((c) => c.enabled) || d.dnsDomains.some((x) => x.trim() !== "");
 }

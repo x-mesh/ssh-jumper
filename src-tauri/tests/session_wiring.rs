@@ -11,7 +11,8 @@ use ssh_jumper_core::network::{CurrentNetwork, Starter};
 use ssh_jumper_core::settings::{AppSettings, AutoConnect, AutoConnectMode, TrustedNetwork};
 use ssh_jumper_core::state::{OnExhausted, ReconnectPolicy, State};
 use ssh_jumper_engine::session::{ConnectParams, DnsParams};
-use ssh_jumper_lib::app_core::{AppCore, AppError, AutoOutcome};
+use ssh_jumper_lib::app_core::{AppCore, AppError, AutoOutcome, HelperStatus};
+use ssh_jumper_lib::helper_install::{HelperReport, HelperState};
 use ssh_jumper_lib::logfile::AppLog;
 use ssh_jumper_lib::session::{BoxFuture, Engine};
 
@@ -21,6 +22,7 @@ enum Call {
     Disconnect,
     SetEnabled(Vec<String>),
     ResetTraffic,
+    UninstallHelper,
 }
 
 struct FakeEngine {
@@ -30,6 +32,7 @@ struct FakeEngine {
     dns: Mutex<Vec<Option<DnsParams>>>,
     latency: Mutex<Latency>,
     pf_warning: Mutex<Option<L10n>>,
+    helper: Mutex<HelperReport>,
 }
 
 impl FakeEngine {
@@ -41,6 +44,7 @@ impl FakeEngine {
             dns: Mutex::new(Vec::new()),
             latency: Mutex::new(Latency::Pending),
             pf_warning: Mutex::new(None),
+            helper: Mutex::new(helper_report(HelperState::Ready)),
         })
     }
 
@@ -97,6 +101,18 @@ impl Engine for FakeEngine {
         self.calls.lock().unwrap().push(Call::ResetTraffic);
     }
 
+    fn helper_report(&self) -> BoxFuture<'_, Result<HelperReport, L10n>> {
+        Box::pin(async move { Ok(self.helper.lock().unwrap().clone()) })
+    }
+
+    fn uninstall_helper(&self) -> BoxFuture<'_, Result<(), L10n>> {
+        Box::pin(async move {
+            self.calls.lock().unwrap().push(Call::UninstallHelper);
+            *self.helper.lock().unwrap() = helper_report(HelperState::NotInstalled);
+            Ok(())
+        })
+    }
+
     fn snapshot(&self) -> Vec<BucketSnapshot> {
         vec![BucketSnapshot {
             cidr: "10.0.0.0/8".into(),
@@ -107,6 +123,16 @@ impl Engine for FakeEngine {
             hosts: Vec::new(),
             untracked: 0,
         }]
+    }
+}
+
+fn helper_report(state: HelperState) -> HelperReport {
+    HelperReport {
+        message: L10n::new(
+            format!("상태 {}", state.name()),
+            format!("state {}", state.name()),
+        ),
+        state,
     }
 }
 
@@ -583,4 +609,61 @@ async fn deleting_the_auto_connect_profile_turns_auto_connect_off() {
     assert_eq!(auto.profile_id, None);
     // 꺼진 뒤에는 다른 설정도 다시 저장할 수 있어야 한다.
     core.save_settings(&core.get_settings().unwrap()).unwrap();
+}
+
+#[tokio::test]
+async fn helper_cannot_be_removed_while_connected() {
+    let (core, engine, _root) = setup("helper-busy");
+    core.save_profile(profile("a", "hostA", &[("10.0.0.0/8", true)])).unwrap();
+    core.connect("a").await.unwrap();
+    engine.clear();
+
+    let err = core.uninstall_helper().await.unwrap_err();
+
+    assert!(matches!(err, AppError::HelperBusy), "{err:?}");
+    assert!(engine.calls().is_empty());
+}
+
+#[tokio::test]
+async fn removing_the_helper_returns_the_new_status() {
+    let (core, engine, _root) = setup("helper-remove");
+
+    let status = core.uninstall_helper().await.unwrap();
+
+    assert_eq!(engine.calls(), vec![Call::UninstallHelper]);
+    assert_eq!(
+        status,
+        HelperStatus {
+            state: "not_installed".into(),
+            message: "상태 not_installed".into(),
+            removable: false,
+        }
+    );
+}
+
+#[tokio::test]
+async fn helper_is_removable_only_when_present_and_disconnected() {
+    let (core, engine, _root) = setup("helper-removable");
+    core.save_profile(profile("a", "hostA", &[])).unwrap();
+
+    *engine.helper.lock().unwrap() = helper_report(HelperState::NotInstalled);
+    assert!(!core.helper_status().await.unwrap().removable);
+
+    *engine.helper.lock().unwrap() = helper_report(HelperState::Ready);
+    let status = core.helper_status().await.unwrap();
+    assert_eq!((status.state.as_str(), status.removable), ("ready", true));
+
+    core.connect("a").await.unwrap();
+    assert!(!core.helper_status().await.unwrap().removable);
+}
+
+#[tokio::test]
+async fn helper_message_follows_the_language_setting() {
+    let (core, _engine, _root) = setup("helper-language");
+    core.save_settings(&AppSettings {
+        language: LanguagePref::En,
+        ..AppSettings::default()
+    })
+    .unwrap();
+    assert_eq!(core.helper_status().await.unwrap().message, "state ready");
 }

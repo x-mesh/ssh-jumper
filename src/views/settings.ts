@@ -1,6 +1,7 @@
 import {
   errorText,
   getCurrentNetwork,
+  getHelperStatus,
   getLoginItem,
   getAppVersion,
   getSettings,
@@ -9,10 +10,12 @@ import {
   resolveSshHost,
   saveSettings,
   setLoginItem,
+  uninstallHelper,
   type AppSettings,
   type AutoConnectMode,
   type CurrentNetwork,
   type Forward,
+  type HelperStatus,
   type LanguageSetting,
   type LoginItemStatus,
   type OnExhausted,
@@ -53,6 +56,9 @@ interface MapNode {
 
 const exhaustedHelpText = (value: OnExhausted): string =>
   value === "release" ? t("settings.exhaustedHelpRelease") : t("settings.exhaustedHelpBlock");
+
+// 암호 창이 떠 있는 동안 화면을 옮기거나 언어를 바꿔 다시 마운트해도 제거를 두 번 요청하지 않게 뷰 밖에 둔다.
+let helperRemoval: Promise<HelperStatus> | null = null;
 
 const nodeHeight = (lines: number) => BASE_H + lines * LINE_H;
 
@@ -227,6 +233,10 @@ export function mountSettings(
               <label class="jk-switch"><input type="checkbox" role="switch" id="se-login" aria-describedby="se-login-help" disabled> <span id="se-login-label">${t("common.off")}</span></label>
             </div>
             <div class="jk-setting">
+              <div><b>${t("settings.helper")}</b><p id="se-helper-help">${t("settings.helperHelp")}</p><p id="se-helper-state">${t("common.loading")}</p></div>
+              <button type="button" class="jk-btn jk-btn-soft" id="se-helper-remove" aria-describedby="se-helper-help" disabled>${t("settings.helperRemove")}</button>
+            </div>
+            <div class="jk-setting">
               <div><b>${t("settings.notify")}</b><p>${t("settings.notifyHelp")}</p></div>
               <label class="jk-switch"><input type="checkbox" role="switch" id="se-notify" disabled> <span id="se-notify-label">${t("common.on")}</span></label>
             </div>
@@ -303,6 +313,8 @@ export function mountSettings(
   const netLine = root.querySelector<HTMLElement>("#se-net-line")!;
   const netAdd = root.querySelector<HTMLButtonElement>("#se-net-add")!;
   const trustedList = root.querySelector<HTMLElement>("#se-trusted")!;
+  const helperState = root.querySelector<HTMLElement>("#se-helper-state")!;
+  const helperRemove = root.querySelector<HTMLButtonElement>("#se-helper-remove")!;
 
   let profiles: Profile[] = [];
   const hops = new Map<string, Hop[] | string>();
@@ -405,6 +417,49 @@ export function mountSettings(
       : `${t("settings.loginHelp")} ${status.reason ?? ""}`;
   };
 
+  let helper: HelperStatus | null = null;
+  let helperSeq = 0;
+  const syncHelperButton = () => {
+    helperRemove.disabled = helperRemoval !== null || !helper?.removable;
+  };
+  const renderHelper = (status: HelperStatus) => {
+    helper = status;
+    helperState.className = "";
+    helperState.textContent = status.message;
+    syncHelperButton();
+  };
+  const showHelperError = (text: string) => {
+    helperState.className = "jk-error";
+    helperState.innerHTML = `${icon("info", "jk-i-s")} ${esc(text)}`;
+  };
+  const loadHelper = async () => {
+    const seq = ++helperSeq;
+    try {
+      const status = await getHelperStatus();
+      if (seq === helperSeq) renderHelper(status);
+    } catch (e) {
+      if (seq !== helperSeq) return;
+      helper = null;
+      showHelperError(t("settings.helperFailed", { error: errorText(e) }));
+      syncHelperButton();
+    }
+  };
+  const followRemoval = async (removal: Promise<HelperStatus>) => {
+    syncHelperButton();
+    try {
+      const status = await removal;
+      // 제거 전에 시작한 상태 읽기가 늦게 도착해 결과를 덮지 않게 한다.
+      helperSeq++;
+      renderHelper(status);
+      showResult(t("settings.helperRemoved"));
+    } catch (e) {
+      showResult(errorText(e), true);
+      await loadHelper();
+      // 결과 문구는 화면 맨 아래에 있어 이 버튼을 누른 위치에서는 보이지 않는다.
+      showHelperError(errorText(e));
+    }
+  };
+
   const save = async (next: AppSettings) => {
     const previous = settings;
     settings = next;
@@ -501,6 +556,14 @@ export function mountSettings(
     }
   });
 
+  helperRemove.addEventListener("click", () => {
+    const removal = uninstallHelper().finally(() => {
+      helperRemoval = null;
+    });
+    helperRemoval = removal;
+    void followRemoval(removal);
+  });
+
   const drawMap = () => {
     map.innerHTML = renderMap(profiles, hops, getStatus(), map.clientWidth - 2 * MAP_PAD);
   };
@@ -533,6 +596,8 @@ export function mountSettings(
 
   void loadMap();
   void loadNetwork();
+  void loadHelper();
+  if (helperRemoval) void followRemoval(helperRemoval);
   root.querySelector<HTMLButtonElement>("#se-onboarding")!.addEventListener("click", onOpenOnboarding);
   void getAppVersion()
     .then((v) => {
@@ -552,13 +617,19 @@ export function mountSettings(
     .then(renderLogin)
     .catch((e) => showResult(t("settings.loginFailed", { error: errorText(e) }), true));
 
+  const statusKey = (s: Status | null) => `${s?.state}|${s?.profile_id}`;
   let lastKey = "";
+  // 상태를 읽을 때마다 launchctl을 실행하므로 연결 상태가 바뀔 때만 다시 읽는다.
+  let helperKey = statusKey(getStatus());
   return {
     update: () => {
       // 프로세스를 띄워 읽으므로 상태 폴링마다 부르지 않고 몇 초에 한 번만 읽는다.
       if (Date.now() - networkAt > NETWORK_REFRESH_MS) void loadNetwork();
-      const s = getStatus();
-      const key = `${s?.state}|${s?.profile_id}`;
+      const key = statusKey(getStatus());
+      if (key !== helperKey) {
+        helperKey = key;
+        void loadHelper();
+      }
       if (key !== lastKey && profiles.length) {
         lastKey = key;
         drawMap();

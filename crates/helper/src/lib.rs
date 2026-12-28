@@ -1,6 +1,7 @@
 //! root로 도는 헬퍼의 요청 처리. 받는 요청은 `ssh_jumper_core::ipc`가 정의한 것뿐이고,
 //! pf 규칙 문구와 resolver 파일 내용은 요청에서 받은 문자열이 아니라 검증된 값으로 만든다.
 
+pub mod launchd;
 pub mod pf;
 pub mod resolver;
 
@@ -229,6 +230,15 @@ fn resolver_response(result: Result<(), ResolverError>) -> Response {
     match result {
         Ok(()) => Response::ok(),
         Err(e) => Response::error(e.code, e.message),
+    }
+}
+
+pub fn parse_args(args: &[String]) -> Result<u32, String> {
+    match args {
+        [flag, value] if flag == "--uid" => value
+            .parse::<u32>()
+            .map_err(|_| format!("--uid 값이 숫자가 아닙니다: {value}")),
+        _ => Err("사용법: ssh-jumper-helper --uid <숫자>".to_string()),
     }
 }
 

@@ -118,3 +118,46 @@ async fn times_out_after_five_seconds_and_stops_using_the_stream() {
     assert_eq!(started.elapsed(), std::time::Duration::from_secs(5));
     assert_eq!(client.flush().await.unwrap_err(), HelperError::HelperLost);
 }
+
+#[tokio::test(start_paused = true)]
+async fn wait_ready_waits_longer_than_a_normal_request() {
+    let (client_end, helper_end) = UnixStream::pair().unwrap();
+    tokio::spawn(async move {
+        let (r, mut w) = helper_end.into_split();
+        let mut lines = BufReader::new(r).lines();
+        let mut delay = std::time::Duration::from_secs(12);
+        while lines.next_line().await.unwrap().is_some() {
+            tokio::time::sleep(std::mem::take(&mut delay)).await;
+            w.write_all(ipc::encode_response(&Response::ok()).as_bytes()).await.unwrap();
+        }
+    });
+    let client = HelperClient::new(client_end);
+
+    let started = tokio::time::Instant::now();
+    client.wait_ready().await.unwrap();
+    assert_eq!(started.elapsed(), std::time::Duration::from_secs(12));
+    client.flush().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn wait_ready_gives_up_after_fifteen_seconds() {
+    let (client_end, _silent_helper) = UnixStream::pair().unwrap();
+    let client = HelperClient::new(client_end);
+
+    let started = tokio::time::Instant::now();
+    assert_eq!(client.wait_ready().await.unwrap_err(), HelperError::NotReady);
+    assert_eq!(started.elapsed(), std::time::Duration::from_secs(15));
+    assert_eq!(client.flush().await.unwrap_err(), HelperError::HelperLost);
+}
+
+#[tokio::test(start_paused = true)]
+async fn wait_ready_accepts_a_rejection_as_an_answer() {
+    let (client_end, helper_end) = UnixStream::pair().unwrap();
+    let seen = fake_helper(helper_end, |_| {
+        Some(Response::error(ErrorCode::PfDisabled, L10n::raw("pf 꺼짐")))
+    });
+    let client = HelperClient::new(client_end);
+
+    client.wait_ready().await.unwrap();
+    assert_eq!(*seen.lock().unwrap(), [Request::CheckPf]);
+}

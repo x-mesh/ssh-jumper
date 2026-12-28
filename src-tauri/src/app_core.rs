@@ -69,6 +69,10 @@ pub enum AppError {
     InvalidSettings(L10n),
     #[error("로그인 시 자동 실행을 바꾸지 못했습니다: {0}")]
     LoginItem(L10n),
+    #[error("연결을 끊은 뒤 네트워크 헬퍼를 제거하세요")]
+    HelperBusy,
+    #[error("네트워크 헬퍼를 처리하지 못했습니다: {0}")]
+    Helper(L10n),
 }
 
 impl Localize for AppError {
@@ -123,6 +127,17 @@ impl Localize for AppError {
                 L10n::new(
                     "로그인 시 자동 실행을 바꾸지 못했습니다",
                     "Could not change launch at login",
+                ),
+                e,
+            ),
+            AppError::HelperBusy => L10n::new(
+                "연결을 끊은 뒤 네트워크 헬퍼를 제거하세요",
+                "Disconnect before removing the network helper",
+            ),
+            AppError::Helper(e) => L10n::caused_by(
+                L10n::new(
+                    "네트워크 헬퍼를 처리하지 못했습니다",
+                    "The network helper operation failed",
                 ),
                 e,
             ),
@@ -181,6 +196,14 @@ pub struct LoginItemStatus {
     /// 개발 빌드처럼 .app 밖에서 실행하면 켤 수 없다.
     pub available: bool,
     pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct HelperStatus {
+    /// `not_installed`, `ready`, `outdated`, `other_user`, `broken`, `not_loaded` 중 하나다.
+    pub state: String,
+    pub message: String,
+    pub removable: bool,
 }
 
 fn enabled_cidrs(profile: &Profile) -> Vec<String> {
@@ -512,6 +535,7 @@ impl AppCore {
         }
         *self.active.lock().expect("활성 프로필 잠금이 오염되었습니다") = Some(profile.id.clone());
         *self.started_by.lock().expect("연결 시작자 잠금이 오염되었습니다") = Some(starter);
+        self.engine.set_lang(self.lang());
         self.engine
             .connect(params)
             .await
@@ -522,6 +546,33 @@ impl AppCore {
         let _op = self.op_lock.lock().await;
         *self.started_by.lock().expect("연결 시작자 잠금이 오염되었습니다") = None;
         self.engine.disconnect().await;
+    }
+
+    pub async fn helper_status(&self) -> Result<HelperStatus, AppError> {
+        let report = self
+            .engine
+            .helper_report()
+            .await
+            .map_err(AppError::Helper)?;
+        let state = report.state.name();
+        Ok(HelperStatus {
+            state: state.to_string(),
+            message: report.message.get(self.lang()).to_string(),
+            removable: state != "not_installed" && !self.engine.state().is_active(),
+        })
+    }
+
+    pub async fn uninstall_helper(&self) -> Result<HelperStatus, AppError> {
+        let _op = self.op_lock.lock().await;
+        if self.engine.state().is_active() {
+            return Err(AppError::HelperBusy);
+        }
+        self.engine.set_lang(self.lang());
+        self.engine
+            .uninstall_helper()
+            .await
+            .map_err(AppError::Helper)?;
+        self.helper_status().await
     }
 
     pub fn started_by(&self) -> Option<Starter> {
